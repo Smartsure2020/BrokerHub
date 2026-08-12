@@ -47,7 +47,11 @@ export interface DatabaseSchema {
   documentFiles: Record<string, { bufferBase64: string; mimeType: string; name: string }>;
 }
 
-const DB_FILE_PATH = path.join(process.cwd(), 'src', 'server', 'db.json');
+const DATA_DIR =
+  process.env.BROKERPRO_DATA_DIR ||
+  path.join(process.cwd(), 'src', 'server');
+
+const DB_FILE_PATH = path.join(DATA_DIR, 'db.json');
 
 function getDefaultData(): DatabaseSchema {
   return {
