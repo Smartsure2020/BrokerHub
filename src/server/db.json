@@ -1,0 +1,183 @@
+{
+  "tenantBranding": {
+    "tenantId": "hrs-insurance",
+    "brokerageName": "HRS Insurance Brokers (Pty) Ltd",
+    "logoUrl": "",
+    "primaryColor": "#000d22",
+    "accentColor": "#0F6E56",
+    "coBrandingText": "Brokerage workspace",
+    "subdomain": "hrs.brokerpro.local",
+    "status": "Published",
+    "verifiedDomain": ""
+  },
+  "books": [
+    {
+      "id": "BOK-01",
+      "name": "Commercial Property & Multi-Peril",
+      "clientCount": 0,
+      "totalSumInsured": 0,
+      "assignedBroker": ""
+    },
+    {
+      "id": "BOK-02",
+      "name": "Heavy Transport & Logistics Fleet",
+      "clientCount": 0,
+      "totalSumInsured": 0,
+      "assignedBroker": ""
+    },
+    {
+      "id": "BOK-03",
+      "name": "Corporate Liability & Cyber",
+      "clientCount": 0,
+      "totalSumInsured": 0,
+      "assignedBroker": ""
+    },
+    {
+      "id": "BOK-04",
+      "name": "Engineering & Plant All-Risks",
+      "clientCount": 0,
+      "totalSumInsured": 0,
+      "assignedBroker": ""
+    }
+  ],
+  "staff": [
+    {
+      "id": "STF-01",
+      "name": "Johan Meyer",
+      "email": "johan.m@hrsinsurance.co.za",
+      "role": "Brokerage Administrator (HRS)",
+      "assignedBooks": [
+        "BOK-01",
+        "BOK-02"
+      ],
+      "status": "Active",
+      "password": "BrokerPro2026!",
+      "quotesCount": 0,
+      "quotesCapacityPct": 0,
+      "claimsCount": 0,
+      "claimsCapacityPct": 0,
+      "dueTodayCount": 0
+    },
+    {
+      "id": "STF-02",
+      "name": "John Smith",
+      "email": "john.s@hrsinsurance.co.za",
+      "role": "Senior Commercial Broker",
+      "assignedBooks": [
+        "BOK-03"
+      ],
+      "status": "Active",
+      "password": "BrokerPro2026!",
+      "quotesCount": 0,
+      "quotesCapacityPct": 0,
+      "claimsCount": 0,
+      "claimsCapacityPct": 0,
+      "dueTodayCount": 0
+    },
+    {
+      "id": "STF-03",
+      "name": "Amara Patel",
+      "email": "amara.p@hrsinsurance.co.za",
+      "role": "Claims Liaison",
+      "assignedBooks": [
+        "BOK-04"
+      ],
+      "status": "Active",
+      "password": "BrokerPro2026!",
+      "quotesCount": 0,
+      "quotesCapacityPct": 0,
+      "claimsCount": 0,
+      "claimsCapacityPct": 0,
+      "dueTodayCount": 0
+    },
+    {
+      "id": "STF-04",
+      "name": "Sarah van Wyk",
+      "email": "sarah.vw@hrsinsurance.co.za",
+      "role": "Brokerage Operations Manager",
+      "assignedBooks": [
+        "BOK-01",
+        "BOK-02",
+        "BOK-03",
+        "BOK-04"
+      ],
+      "status": "Active",
+      "password": "BrokerPro2026!",
+      "quotesCount": 0,
+      "quotesCapacityPct": 0,
+      "claimsCount": 0,
+      "claimsCapacityPct": 0,
+      "dueTodayCount": 0
+    }
+  ],
+  "ports": [
+    {
+      "id": "PORT-01",
+      "name": "Quote Submission Port",
+      "responsibility": "Records quote submissions for later processing handoff",
+      "status": "Integration Not Configured",
+      "lastHealthCheck": ""
+    },
+    {
+      "id": "PORT-02",
+      "name": "Claim Submission Port",
+      "responsibility": "Records FNOL and evidence intake for later processing handoff",
+      "status": "Integration Not Configured",
+      "lastHealthCheck": ""
+    },
+    {
+      "id": "PORT-03",
+      "name": "Policy Status Feed Port",
+      "responsibility": "Receives read-only policy status updates",
+      "status": "Integration Not Configured",
+      "lastHealthCheck": ""
+    },
+    {
+      "id": "PORT-04",
+      "name": "Status Update Feed Port",
+      "responsibility": "Receives broker-safe record status updates",
+      "status": "Integration Not Configured",
+      "lastHealthCheck": ""
+    },
+    {
+      "id": "PORT-05",
+      "name": "Document Handoff Port",
+      "responsibility": "Provides neutral document handoff metadata",
+      "status": "Integration Not Configured",
+      "lastHealthCheck": ""
+    },
+    {
+      "id": "PORT-06",
+      "name": "Email Intake Port",
+      "responsibility": "Receives email intake metadata",
+      "status": "Integration Not Configured",
+      "lastHealthCheck": ""
+    },
+    {
+      "id": "PORT-07",
+      "name": "Notification Delivery Port",
+      "responsibility": "Delivers notifications outside BrokerPro",
+      "status": "Integration Not Configured",
+      "lastHealthCheck": ""
+    }
+  ],
+  "clients": [],
+  "quotes": [],
+  "claims": [],
+  "documents": [],
+  "actions": [],
+  "notifications": [],
+  "teamWorkload": [],
+  "auditLogs": [],
+  "drafts": [],
+  "policies": [],
+  "communications": [],
+  "activityEvents": [],
+  "slaPreferences": {
+    "urgentThresholdHours": 24,
+    "overdueThresholdHours": 48,
+    "renewalWarningDays": 60,
+    "dashboardPriorityOrdering": "urgent-first"
+  },
+  "documentFiles": {}
+}

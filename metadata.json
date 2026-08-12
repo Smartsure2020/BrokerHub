@@ -1,0 +1,6 @@
+{
+  "name": "BrokerPro SA",
+  "description": "Commercial insurance broker operational workspace for client portfolios, quotes, claims, documents, admin queue, and team workload management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
