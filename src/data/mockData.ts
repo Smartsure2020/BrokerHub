@@ -1,5 +1,7 @@
 import {
   BookOfBusiness,
+  BrokerageWorkspaceRecord,
+  PlatformUser,
   NeutralIntegrationPort,
   StaffMember,
   TenantBranding,
@@ -19,11 +21,36 @@ export const DEFAULT_TENANT_BRANDING: TenantBranding = {
   verifiedDomain: '',
 };
 
+export const INITIAL_PLATFORM_USERS: PlatformUser[] = [
+  {
+    id: 'PLT-01',
+    name: 'BrokerPro Platform Operator',
+    email: 'platform@brokerpro.local',
+    role: 'Platform Superuser',
+    status: 'Active',
+  },
+];
+
+export const INITIAL_BROKERAGE_WORKSPACES: BrokerageWorkspaceRecord[] = [
+  {
+    tenantId: 'hrs-insurance',
+    legalName: 'HRS Insurance Brokers (Pty) Ltd',
+    tradingName: 'HRS Insurance Brokers',
+    primaryContactName: 'Johan Meyer',
+    primaryContactEmail: 'johan.m@hrsinsurance.co.za',
+    intendedSubdomain: 'hrs',
+    branding: { ...DEFAULT_TENANT_BRANDING },
+    lifecycleState: 'Active',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  },
+];
+
 export const INITIAL_BOOKS_OF_BUSINESS: BookOfBusiness[] = [
-  { id: 'BOK-01', name: 'Commercial Property & Multi-Peril', clientCount: 0, totalSumInsured: 0, assignedBroker: '' },
-  { id: 'BOK-02', name: 'Heavy Transport & Logistics Fleet', clientCount: 0, totalSumInsured: 0, assignedBroker: '' },
-  { id: 'BOK-03', name: 'Corporate Liability & Cyber', clientCount: 0, totalSumInsured: 0, assignedBroker: '' },
-  { id: 'BOK-04', name: 'Engineering & Plant All-Risks', clientCount: 0, totalSumInsured: 0, assignedBroker: '' },
+  { id: 'BOK-01', tenantId: 'hrs-insurance', name: 'Commercial Property & Multi-Peril', clientCount: 0, totalSumInsured: 0, assignedBroker: '' },
+  { id: 'BOK-02', tenantId: 'hrs-insurance', name: 'Heavy Transport & Logistics Fleet', clientCount: 0, totalSumInsured: 0, assignedBroker: '' },
+  { id: 'BOK-03', tenantId: 'hrs-insurance', name: 'Corporate Liability & Cyber', clientCount: 0, totalSumInsured: 0, assignedBroker: '' },
+  { id: 'BOK-04', tenantId: 'hrs-insurance', name: 'Engineering & Plant All-Risks', clientCount: 0, totalSumInsured: 0, assignedBroker: '' },
 ];
 
 export const INITIAL_STAFF_MEMBERS: StaffMember[] = [
@@ -46,11 +73,11 @@ export const INITIAL_STAFF_MEMBERS: StaffMember[] = [
 ];
 
 export const INITIAL_NEUTRAL_PORTS: NeutralIntegrationPort[] = [
-  { id: 'PORT-01', name: 'Quote Submission Port', responsibility: 'Records quote submissions for later processing handoff', status: 'Integration Not Configured', lastHealthCheck: '' },
-  { id: 'PORT-02', name: 'Claim Submission Port', responsibility: 'Records FNOL and evidence intake for later processing handoff', status: 'Integration Not Configured', lastHealthCheck: '' },
-  { id: 'PORT-03', name: 'Policy Status Feed Port', responsibility: 'Receives read-only policy status updates', status: 'Integration Not Configured', lastHealthCheck: '' },
-  { id: 'PORT-04', name: 'Status Update Feed Port', responsibility: 'Receives broker-safe record status updates', status: 'Integration Not Configured', lastHealthCheck: '' },
-  { id: 'PORT-05', name: 'Document Handoff Port', responsibility: 'Provides neutral document handoff metadata', status: 'Integration Not Configured', lastHealthCheck: '' },
-  { id: 'PORT-06', name: 'Email Intake Port', responsibility: 'Receives email intake metadata', status: 'Integration Not Configured', lastHealthCheck: '' },
-  { id: 'PORT-07', name: 'Notification Delivery Port', responsibility: 'Delivers notifications outside BrokerPro', status: 'Integration Not Configured', lastHealthCheck: '' },
+  { id: 'PORT-01', name: 'Quote Submission Port', responsibility: 'Records quote submissions for later processing handoff', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured' },
+  { id: 'PORT-02', name: 'Claim Submission Port', responsibility: 'Records FNOL and evidence intake for later processing handoff', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured' },
+  { id: 'PORT-03', name: 'Policy Status Feed Port', responsibility: 'Receives read-only policy status updates', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured' },
+  { id: 'PORT-04', name: 'Status Update Feed Port', responsibility: 'Receives broker-safe record status updates', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured' },
+  { id: 'PORT-05', name: 'Document Handoff Port', responsibility: 'Provides neutral document handoff metadata', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured' },
+  { id: 'PORT-06', name: 'Email Intake Port', responsibility: 'Receives email intake metadata', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured' },
+  { id: 'PORT-07', name: 'Notification Delivery Port', responsibility: 'Delivers notifications outside BrokerPro', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured' },
 ];

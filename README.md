@@ -1,23 +1,26 @@
 # BrokerPro SA
 
-BrokerPro SA is a standalone, white-labelled broker workspace prototype for South African insurance brokerages. It provides a local operating experience for clients, policies, quotes, FNOL claims, documents, actions, communication drafts and notifications.
+BrokerPro SA is a standalone, white-labelled external broker workspace prototype for South African insurance brokerages. It provides local workflows for clients, policies, quotes, FNOL claims, documents, actions, communication drafts and notifications, plus a separate platform control centre for brokerage workspace onboarding.
 
-This repository is an internal functional prototype. It uses synthetic or empty data only. It does not claim production security, POPIA compliance, or readiness for real broker data.
+This is an internal functional prototype. It uses synthetic or empty data only. It is not production-ready, POPIA-certified, or suitable for real broker or policyholder data.
 
 ## Run locally
 
-Prerequisites:
-
-- Node.js 20 or newer
-
-Install dependencies and start the local server:
+Prerequisites: Node.js 20 or newer.
 
 ```text
 npm install
 npm run dev
 ```
 
-Open the local URL printed by the server. The prototype uses its existing authentication flow. No Gemini API key or unrelated external API key is required.
+Open the local URL printed by the server. No external API key is required.
+
+Prototype accounts:
+
+- Brokerage administrator: `STF-01` / `BrokerPro2026!`
+- Platform operator: `platform@brokerpro.local` / `BrokerProPlatform2026!`
+
+These credentials are synthetic acceptance credentials only. Replace the identity and session design before using real data.
 
 ## Validate the project
 
@@ -27,38 +30,31 @@ npm test
 npm run build
 ```
 
-The isolated workflow suite covers empty runtime state, draft create/update/resume/delete, save conflicts, client scoping, quote and FNOL receipts, checklist persistence, action reassignment, document failure, communication drafts, neutral integration standby and branding persistence.
+The test suite covers the Phase 2 workflows and the Phase 3 entry gate, platform-superuser authorization, registry-only onboarding, immutable provisioning receipts, lifecycle audit history, staff invitations, book creation and assignment, neutral connector metadata, and correlation-backed integration exceptions.
 
 ## Product boundaries
 
-- Operational records are empty on a fresh runtime database. Test fixtures are isolated to the test suite.
-- Quote and FNOL records are saved as local BrokerPro records. They do not claim external delivery.
-- Policies are read-only and remain empty while the policy status integration is not configured.
-- Communication drafts can be edited, copied and downloaded. There is no functional send action.
-- Document downloads use expiring signed links from the existing prototype API.
-- Neutral integration ports fail closed as `Integration Not Configured`.
-- No live email, policy administration, claims, underwriting or payment system is connected.
+- BrokerPro is an external brokerage workspace. It does not replace or embed an internal processing platform.
+- Fresh runtime operational data is empty. Test fixtures are isolated to the test suite.
+- Quote and FNOL receipts confirm local BrokerPro recording only. They do not claim external delivery.
+- Policies remain read-only and empty while their neutral status port is not configured.
+- Communication drafts can be copied or downloaded. There is no functional send action.
+- Document downloads use expiring signed links from the prototype API.
+- All seven neutral ports remain `Integration Not Configured` unless a later phase adds a separately acknowledged connector.
+- Connector metadata and integration exceptions remain local administrative records. No email, policy, claims, underwriting, document, notification or payment operation is delivered externally.
+- Platform onboarding creates a brokerage registry record and an immutable provisioning receipt. It does not create operational dummy data or imply DNS, email, identity or processing activation.
 
-## Credential handling
+## Credential handling and deferred security
 
-Do not place real passwords, invitation tokens, customer data, policy data or secrets in this repository. The prototype authentication and seeded staff records are for synthetic local acceptance only. Replace the prototype identity and session design before using any real broker data.
-
-The following security work remains intentionally deferred for later remediation:
-
-- password hashing and secret removal from seed data;
-- secure session storage instead of browser local storage;
-- book and owner scoping for notification and communication routes;
-- production-grade tenant, session, concurrency and data protection controls.
+Do not commit real passwords, invitation tokens, customer data, policy data or secrets. Prototype session tokens currently use browser local storage, and seeded passwords are intentionally synthetic. Production identity provider, password reset, password hashing, POPIA controls, production-grade multi-tenant isolation and secure session storage remain deferred.
 
 ## Architecture
 
-- React and Vite provide the browser workspace.
-- Express provides the local server-backed prototype API.
-- `src/server/db.json` is the local persistence store.
-- `src/App.tsx` contains the active 16-screen workspace and shared state boundaries.
-- `src/server/routes/apiRouter.ts` contains the prototype API routes.
+- React and Vite provide the browser application.
+- Express provides the server-backed prototype API.
+- `src/server/db.json` is local persistence for this prototype.
+- `src/App.tsx` contains the brokerage workspace, durable URL state, entry-gate UX and platform control centre.
+- `src/server/routes/apiRouter.ts` contains brokerage and platform control-plane routes.
 - `scripts/test-gates.ts` contains isolated HTTP workflow tests.
 
-## Status
-
-Phase 2 is implemented as a functional prototype. Production security remediation, live integrations and real broker-data readiness are deferred by design.
+Phase 3 remains an internal functional prototype. Do not represent it as ready for real broker or policyholder data.

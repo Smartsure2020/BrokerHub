@@ -13,6 +13,7 @@ import {
   ChevronDown,
   ChevronRight,
   CircleDashed,
+  ClipboardList,
   Clock3,
   Copy,
   Download,
@@ -39,6 +40,7 @@ import {
   Upload,
   UserRound,
   Users,
+  UserPlus,
   X,
 } from 'lucide-react';
 import {
@@ -48,10 +50,14 @@ import {
   Claim,
   Client,
   CommunicationDraft,
+  BrokerageWorkspaceRecord,
+  IntegrationException,
   DocumentItem,
   DraftItem,
   NeutralIntegrationPort,
   NotificationItem,
+  PlatformActivityEntry,
+  PlatformUser,
   PolicyRecord,
   Quote,
   SLAPreferences,
@@ -59,7 +65,7 @@ import {
   TenantBranding,
   ViewTab,
 } from './types';
-import { api, clearSession, getAuthToken, setActiveUserId, setAuthToken } from './lib/api';
+import { api, clearSession, getAuthToken, setActiveTenantId, setActiveUserId, setAuthToken } from './lib/api';
 
 type WorkspaceData = {
   branding: TenantBranding;
@@ -76,6 +82,7 @@ type WorkspaceData = {
   activities: ActivityEvent[];
   drafts: DraftItem[];
   ports: NeutralIntegrationPort[];
+  integrationExceptions: IntegrationException[];
   sla: SLAPreferences;
 };
 
@@ -85,7 +92,7 @@ const emptyWorkspace: WorkspaceData = {
     accentColor: '#0d765d', coBrandingText: 'Brokerage workspace', subdomain: '', status: 'Draft', verifiedDomain: '',
   },
   books: [], staff: [], clients: [], quotes: [], claims: [], documents: [], actions: [], policies: [],
-  notifications: [], communications: [], activities: [], drafts: [], ports: [],
+  notifications: [], communications: [], activities: [], drafts: [], ports: [], integrationExceptions: [],
   sla: { urgentThresholdHours: 24, overdueThresholdHours: 48, renewalWarningDays: 60, dashboardPriorityOrdering: 'urgent-first' },
 };
 
@@ -100,6 +107,29 @@ const navItems: Array<{ id: ViewTab; label: string; icon: typeof Home }> = [
   { id: 'communications', label: 'Communications', icon: MessageSquare },
   { id: 'brokerage-admin', label: 'Brokerage Administration', icon: Settings },
 ];
+
+const durableScreens: ViewTab[] = ['dashboard', 'actions-required', 'clients', 'client-detail', 'policies', 'policy-detail', 'quotes', 'new-quote', 'quote-detail', 'claims', 'fnol-claim', 'claim-detail', 'documents', 'communications', 'brokerage-admin', 'platform-control'];
+
+function readRouteState() {
+  const params = new URLSearchParams(window.location.search);
+  const requested = params.get('screen') as ViewTab;
+  return {
+    screen: durableScreens.includes(requested) ? requested : 'dashboard' as ViewTab,
+    clientId: params.get('client') || undefined,
+    policyId: params.get('policy') || undefined,
+    quoteId: params.get('quote') || undefined,
+    claimId: params.get('claim') || undefined,
+  };
+}
+
+function routeUrl(screen: ViewTab, ids: { clientId?: string; policyId?: string; quoteId?: string; claimId?: string }) {
+  const params = new URLSearchParams({ screen });
+  if (ids.clientId) params.set('client', ids.clientId);
+  if (ids.policyId) params.set('policy', ids.policyId);
+  if (ids.quoteId) params.set('quote', ids.quoteId);
+  if (ids.claimId) params.set('claim', ids.claimId);
+  return `${window.location.pathname}?${params.toString()}`;
+}
 
 const quoteStatuses = ['Draft', 'Recorded in BrokerPro', 'Awaiting broker information', 'Ready for internal review', 'Under review', 'Terms received', 'Client review', 'Accepted', 'Declined', 'Closed', 'Integration Not Configured'];
 const claimStatuses = ['Draft FNOL', 'Recorded in BrokerPro', 'Awaiting evidence', 'Ready for internal review', 'Under review', 'Update available', 'Closed', 'Integration Not Configured'];
@@ -183,7 +213,8 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (payload: any) => vo
     event.preventDefault(); setSaving(true); setError('');
     try {
       const result = mode === 'sign-in' ? await api.login(email, password) : await api.acceptInvite(email, inviteToken, password);
-      setAuthToken(result.token); setActiveUserId(result.user.id); onAuthenticated(result);
+      const authResult = result as any;
+      setAuthToken(authResult.token); setActiveTenantId(mode === 'sign-in' ? authResult.tenantId : 'hrs-insurance'); setActiveUserId(authResult.user?.id || ''); onAuthenticated(mode === 'sign-in' ? authResult : { ...authResult, principalType: 'brokerage', tenantId: 'hrs-insurance', tenantBranding: null });
     } catch (err: any) { setError(err.message || 'Unable to continue.'); }
     finally { setSaving(false); }
   };
@@ -195,27 +226,35 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (payload: any) => vo
 
 function App() {
   const [authResolved, setAuthResolved] = useState(false);
-  const [user, setUser] = useState<StaffMember | null>(null);
+  const [user, setUser] = useState<StaffMember | PlatformUser | null>(null);
   const [workspace, setWorkspace] = useState<WorkspaceData>(emptyWorkspace);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
-  const [screen, setScreen] = useState<ViewTab>('dashboard');
+  const initialRoute = readRouteState();
+  const [screen, setScreen] = useState<ViewTab>(initialRoute.screen);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [search, setSearch] = useState('');
-  const [selectedClientId, setSelectedClientId] = useState<string>();
-  const [selectedPolicyId, setSelectedPolicyId] = useState<string>();
-  const [selectedQuoteId, setSelectedQuoteId] = useState<string>();
-  const [selectedClaimId, setSelectedClaimId] = useState<string>();
   const [showNotifications, setShowNotifications] = useState(false);
   const [showAccountMenu, setShowAccountMenu] = useState(false);
+  const accountTriggerRef = useRef<HTMLButtonElement>(null);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
+  const mobileCloseRef = useRef<HTMLButtonElement>(null);
+  const mobileNavRef = useRef<HTMLElement>(null);
+  const mobileOpenerRef = useRef<HTMLElement | null>(null);
+  const routePopRef = useRef(false);
+  const routeInitialRef = useRef(true);
+  const [selectedClientId, setSelectedClientId] = useState<string | undefined>(initialRoute.clientId);
+  const [selectedPolicyId, setSelectedPolicyId] = useState<string | undefined>(initialRoute.policyId);
+  const [selectedQuoteId, setSelectedQuoteId] = useState<string | undefined>(initialRoute.quoteId);
+  const [selectedClaimId, setSelectedClaimId] = useState<string | undefined>(initialRoute.claimId);
 
   const loadWorkspace = async () => {
     setLoading(true); setLoadError('');
     try {
-      const [branding, books, staff, clients, quotes, claims, documents, actions, policies, notifications, communications, activities, drafts, ports, sla] = await Promise.all([
-        api.getBranding(), api.getBooks(), api.getStaff(), api.getClients(), api.getQuotes(), api.getClaims(), api.getDocuments(), api.getActions(), api.getPolicies(), api.getNotifications(), api.getCommunications(), api.getActivities(), api.getDrafts(), api.getPorts(), api.getSlaPreferences(),
+      const [branding, books, staff, clients, quotes, claims, documents, actions, policies, notifications, communications, activities, drafts, ports, integrationExceptions, sla] = await Promise.all([
+        api.getBranding(), api.getBooks(), api.getStaff(), api.getClients(), api.getQuotes(), api.getClaims(), api.getDocuments(), api.getActions(), api.getPolicies(), api.getNotifications(), api.getCommunications(), api.getActivities(), api.getDrafts(), api.getPorts(), api.getIntegrationExceptions(), api.getSlaPreferences(),
       ]);
-      setWorkspace({ branding, books, staff, clients, quotes, claims, documents, actions, policies, notifications, communications, activities, drafts, ports, sla });
+      setWorkspace({ branding, books, staff, clients, quotes, claims, documents, actions, policies, notifications, communications, activities, drafts, ports, integrationExceptions, sla });
     } catch (err: any) {
       if (err.status === 401) { clearSession(); setUser(null); }
       setLoadError(err.message || 'The workspace could not be loaded.');
@@ -225,13 +264,66 @@ function App() {
   useEffect(() => {
     const token = getAuthToken();
     if (!token) { setAuthResolved(true); return; }
-    api.getMe().then((result) => { setUser(result.user); setWorkspace((current) => ({ ...current, branding: result.tenantBranding })); }).catch(() => clearSession()).finally(() => setAuthResolved(true));
+    api.getMe().then((result) => { setActiveTenantId(result.tenantId); setUser(result.user || result.platformUser || null); if (result.tenantBranding) setWorkspace((current) => ({ ...current, branding: result.tenantBranding! })); }).catch(() => clearSession()).finally(() => setAuthResolved(true));
   }, []);
 
-  useEffect(() => { if (user) loadWorkspace(); }, [user]);
+  useEffect(() => {
+    const onPopState = () => {
+      const next = readRouteState();
+      routePopRef.current = true;
+      setScreen(next.screen); setSelectedClientId(next.clientId); setSelectedPolicyId(next.policyId); setSelectedQuoteId(next.quoteId); setSelectedClaimId(next.claimId);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
-  const handleAuthenticated = (result: any) => { setUser(result.user); setWorkspace((current) => ({ ...current, branding: result.tenantBranding || current.branding })); setScreen('dashboard'); };
-  const navigate = (next: ViewTab) => { setScreen(next); setMobileOpen(false); setShowNotifications(false); setShowAccountMenu(false); };
+  useEffect(() => {
+    const nextUrl = routeUrl(screen, { clientId: selectedClientId, policyId: selectedPolicyId, quoteId: selectedQuoteId, claimId: selectedClaimId });
+    if (routeInitialRef.current || routePopRef.current) {
+      window.history.replaceState({ screen }, '', nextUrl);
+      routeInitialRef.current = false;
+      routePopRef.current = false;
+    } else {
+      window.history.pushState({ screen }, '', nextUrl);
+    }
+  }, [screen, selectedClientId, selectedPolicyId, selectedQuoteId, selectedClaimId]);
+
+  useEffect(() => {
+    if (!showAccountMenu) return;
+    const opener = document.activeElement as HTMLElement | null;
+    accountTriggerRef.current?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { event.preventDefault(); setShowAccountMenu(false); }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (!accountMenuRef.current?.contains(event.target as Node) && !accountTriggerRef.current?.contains(event.target as Node)) setShowAccountMenu(false);
+    };
+    document.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => { document.removeEventListener('keydown', onKey); document.removeEventListener('pointerdown', onPointerDown); opener?.focus(); };
+  }, [showAccountMenu]);
+
+  useEffect(() => {
+    if (!mobileOpen) return;
+    mobileOpenerRef.current = document.activeElement as HTMLElement;
+    mobileCloseRef.current?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { event.preventDefault(); setMobileOpen(false); return; }
+      if (event.key !== 'Tab' || !mobileNavRef.current) return;
+      const focusable = Array.from(mobileNavRef.current.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')) as HTMLElement[];
+      if (!focusable.length) return;
+      const first = focusable[0]; const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('keydown', onKey); mobileOpenerRef.current?.focus(); };
+  }, [mobileOpen]);
+
+  useEffect(() => { if (user && user.role !== 'Platform Superuser') loadWorkspace(); }, [user]);
+
+  const handleAuthenticated = (result: any) => { setActiveTenantId(result.tenantId); setUser(result.user || result.platformUser); setWorkspace((current) => ({ ...current, branding: result.tenantBranding || current.branding })); setScreen(result.principalType === 'platform' ? 'platform-control' : readRouteState().screen === 'platform-control' ? 'dashboard' : readRouteState().screen); };
+  const navigate = (next: ViewTab) => { setScreen(next); setMobileOpen(false); setShowNotifications(false); setShowAccountMenu(false); setSearch(''); };
   const refreshAfterMutation = async () => { await loadWorkspace(); };
   const handleSignOut = async () => {
     await api.logout().catch(() => undefined);
@@ -244,10 +336,11 @@ function App() {
 
   if (!authResolved) return <LoadingState label="Preparing sign-in…" />;
   if (!user) return <AuthScreen onAuthenticated={handleAuthenticated} />;
+  if (user.role === 'Platform Superuser') return <PlatformControlCenter user={user} onSignOut={handleSignOut} />;
 
   return <div className="app-shell" style={{ '--accent': workspace.branding.accentColor, '--primary': workspace.branding.primaryColor } as React.CSSProperties}>
-    <header className="topbar"><div className="topbar-left"><button className="icon-button mobile-only" aria-label="Open navigation" onClick={() => setMobileOpen(true)}><Menu size={20} /></button><div className="brand-mark small">BP</div><div className="tenant-lockup"><strong>{workspace.branding.brokerageName || 'Brokerage workspace'}</strong><span>{workspace.branding.coBrandingText}</span></div></div><div className="topbar-actions"><div className="global-search"><Search size={16} /><input aria-label="Global search" placeholder="Search clients, policies, quotes…" value={search} onChange={(e) => setSearch(e.target.value)} />{search && <SearchResults query={search} workspace={workspace} navigate={navigate} setSelectedClientId={setSelectedClientId} setSelectedPolicyId={setSelectedPolicyId} setSelectedQuoteId={setSelectedQuoteId} setSelectedClaimId={setSelectedClaimId} />}</div><button className="icon-button notification-button" aria-label="Notifications" onClick={() => setShowNotifications(!showNotifications)}><Bell size={18} />{workspace.notifications.some((item) => item.unread) && <span className="notification-dot" />}</button><button className="user-chip account-trigger" aria-haspopup="menu" aria-expanded={showAccountMenu} onClick={() => setShowAccountMenu(!showAccountMenu)}><span className="avatar">{user.name.slice(0, 1).toUpperCase()}</span><span className="user-chip-copy"><strong>{user.name}</strong><small>{user.role}</small></span><ChevronDown size={14} /></button>{showAccountMenu && <div className="account-menu" role="menu"><div className="account-menu-heading"><strong>{user.name}</strong><small>{user.email}</small></div><button role="menuitem" onClick={handleSignOut}><ArrowLeft size={15} /> Sign out</button></div>}</div></header>
-    <div className="app-body"><aside className={`sidebar ${mobileOpen ? 'open' : ''}`}>{mobileOpen && <button className="icon-button mobile-close" aria-label="Close navigation" onClick={() => setMobileOpen(false)}><X size={19} /></button>}<div className="sidebar-section-label">Workspace</div>{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={`nav-item ${screen === id ? 'active' : ''} ${id === 'brokerage-admin' && !user.role.includes('Administrator') && !user.role.includes('Operations Manager') ? 'hidden-nav' : ''}`} onClick={() => navigate(id)}><Icon size={17} /><span>{label}</span>{id === 'actions-required' && workspace.actions.length > 0 && <span className="nav-count">{workspace.actions.length}</span>}</button>)}<div className="sidebar-footer"><LockKeyhole size={14} /> Local prototype state</div></aside>{mobileOpen && <div className="sidebar-scrim" onClick={() => setMobileOpen(false)} />}
+    <header className="topbar"><div className="topbar-left"><button className="icon-button mobile-only" aria-label="Open navigation" onClick={() => setMobileOpen(true)}><Menu size={20} /></button><div className="brand-mark small">BP</div><div className="tenant-lockup"><strong>{workspace.branding.brokerageName || 'Brokerage workspace'}</strong><span>{workspace.branding.coBrandingText}</span></div></div><div className="topbar-actions"><div className="global-search"><Search size={16} /><input aria-label="Global search" placeholder="Search clients, policies, quotes…" value={search} onChange={(e) => setSearch(e.target.value)} onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); setSearch(''); } }} />{search && <SearchResults query={search} workspace={workspace} navigate={navigate} setSelectedClientId={setSelectedClientId} setSelectedPolicyId={setSelectedPolicyId} setSelectedQuoteId={setSelectedQuoteId} setSelectedClaimId={setSelectedClaimId} />}</div><button className="icon-button notification-button" aria-label="Notifications" onClick={() => setShowNotifications(!showNotifications)}><Bell size={18} />{workspace.notifications.some((item) => item.unread) && <span className="notification-dot" />}</button><button ref={accountTriggerRef} className="user-chip account-trigger" aria-haspopup="menu" aria-expanded={showAccountMenu} onClick={() => setShowAccountMenu(!showAccountMenu)}><span className="avatar">{user.name.slice(0, 1).toUpperCase()}</span><span className="user-chip-copy"><strong>{user.name}</strong><small>{user.role}</small></span><ChevronDown size={14} /></button>{showAccountMenu && <div ref={accountMenuRef} className="account-menu" role="menu"><div className="account-menu-heading"><strong>{user.name}</strong><small>{user.email}</small></div><button role="menuitem" onClick={handleSignOut}><ArrowLeft size={15} /> Sign out</button></div>}</div></header>
+    <div className="app-body"><aside ref={mobileNavRef} className={`sidebar ${mobileOpen ? 'open' : ''}`} role={mobileOpen ? 'dialog' : undefined} aria-modal={mobileOpen ? 'true' : undefined} aria-label={mobileOpen ? 'Workspace navigation' : undefined}>{mobileOpen && <button ref={mobileCloseRef} className="icon-button mobile-close" aria-label="Close navigation" onClick={() => setMobileOpen(false)}><X size={19} /></button>}<div className="sidebar-section-label">Workspace</div>{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={`nav-item ${screen === id ? 'active' : ''} ${id === 'brokerage-admin' && !user.role.includes('Administrator') && !user.role.includes('Operations Manager') ? 'hidden-nav' : ''}`} onClick={() => navigate(id)}><Icon size={17} /><span>{label}</span>{id === 'actions-required' && workspace.actions.length > 0 && <span className="nav-count">{workspace.actions.length}</span>}</button>)}<div className="sidebar-footer"><LockKeyhole size={14} /> Local prototype state</div></aside>{mobileOpen && <div className="sidebar-scrim" aria-hidden="true" onClick={() => setMobileOpen(false)} />}
       <main className="main-content">{loadError && <InlineError message={loadError} onRetry={loadWorkspace} />}{loading && <LoadingState />}{!loading && <ScreenRouter screen={screen} workspace={workspace} user={user} navigate={navigate} refresh={refreshAfterMutation} selectedClientId={selectedClientId} setSelectedClientId={setSelectedClientId} selectedPolicyId={selectedPolicyId} setSelectedPolicyId={setSelectedPolicyId} selectedQuoteId={selectedQuoteId} setSelectedQuoteId={setSelectedQuoteId} selectedClaimId={selectedClaimId} setSelectedClaimId={setSelectedClaimId} />}</main></div>
     {showNotifications && <NotificationDrawer notifications={workspace.notifications} onClose={() => setShowNotifications(false)} onRefresh={loadWorkspace} navigate={navigate} setSelectedQuoteId={setSelectedQuoteId} setSelectedClaimId={setSelectedClaimId} />}
   </div>;
@@ -261,6 +354,64 @@ function SearchResults({ query, workspace, navigate, setSelectedClientId, setSel
   const claims = workspace.claims.filter((item: Claim) => `${item.id} ${item.clientName} ${item.submissionLedgerRef?.submissionId || ''}`.toLowerCase().includes(q)).slice(0, 4);
   const hasResults = clients.length + policies.length + quotes.length + claims.length > 0;
   return <div className="search-results" role="listbox">{!hasResults ? <div className="search-empty">No matching records in the current client state.</div> : <>{[[clients, 'Clients'], [policies, 'Policies'], [quotes, 'Quotes'], [claims, 'Claims']].map(([items, label]: any) => items.length > 0 && <div key={label} className="search-group"><small>{label}</small>{items.map((item: any) => <button key={item.id} onClick={() => { if (label === 'Clients') { setSelectedClientId(item.id); navigate('client-detail'); } if (label === 'Policies') { setSelectedPolicyId(item.id); navigate('policy-detail'); } if (label === 'Quotes') { setSelectedQuoteId(item.id); navigate('quote-detail'); } if (label === 'Claims') { setSelectedClaimId(item.id); navigate('claim-detail'); } }}>{item.id}<span>{item.name || item.clientName || item.policyNumber}</span></button>)}</div>)}</>}</div>;
+}
+
+function PlatformControlCenter({ user, onSignOut }: { user: PlatformUser; onSignOut: () => void }) {
+  const [tab, setTab] = useState<'registry' | 'onboarding' | 'activity'>('registry');
+  const [workspaces, setWorkspaces] = useState<BrokerageWorkspaceRecord[]>([]);
+  const [activity, setActivity] = useState<PlatformActivityEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [receipt, setReceipt] = useState<any>();
+
+  const load = async () => {
+    setLoading(true); setError('');
+    try { const [nextWorkspaces, nextActivity] = await Promise.all([api.getPlatformWorkspaces(), api.getPlatformActivity()]); setWorkspaces(nextWorkspaces); setActivity(nextActivity); }
+    catch (err: any) { setError(err.message || 'The platform control centre could not be loaded.'); }
+    finally { setLoading(false); }
+  };
+  useEffect(() => { load(); }, []);
+
+  const changeLifecycle = async (workspace: BrokerageWorkspaceRecord, next: string) => {
+    if (!next) return;
+    try { await api.updateBrokerageLifecycle(workspace.tenantId, next as BrokerageWorkspaceRecord['lifecycleState']); await load(); }
+    catch (err: any) { setError(err.message || 'Lifecycle change was rejected by the server.'); }
+  };
+
+  return <div className="platform-shell"><header className="platform-topbar"><div className="platform-brand"><div className="brand-mark">BP</div><div><p className="eyebrow">Platform control centre</p><strong>Brokerage workspace registry</strong><small>Onboard and administer brokerage workspaces without entering operational data.</small></div></div><div className="platform-user"><span>{user.name}</span><button className="button quiet" onClick={onSignOut}>Sign out</button></div></header><main className="platform-main"><div className="platform-hero"><div><p className="eyebrow">External platform foundation</p><h1>Brokerage workspaces</h1><p>Registry and onboarding controls remain separate from every brokerage workspace. DNS, identity, email and processing activation are not implied.</p></div><StatusBadge value="Platform only" /></div><div className="tab-bar platform-tabs"><button className={tab === 'registry' ? 'active' : ''} onClick={() => setTab('registry')}>Workspace registry</button><button className={tab === 'onboarding' ? 'active' : ''} onClick={() => setTab('onboarding')}>Guided onboarding</button><button className={tab === 'activity' ? 'active' : ''} onClick={() => setTab('activity')}>Platform activity</button></div>{error && <InlineError message={error} onRetry={load} />}{loading ? <LoadingState label="Loading platform records…" /> : tab === 'registry' ? <PlatformRegistry workspaces={workspaces} onLifecycleChange={changeLifecycle} /> : tab === 'onboarding' ? <OnboardingWizard onCreated={(nextReceipt) => { setReceipt(nextReceipt); load(); }} receipt={receipt} /> : <PlatformActivity entries={activity} />}</main></div>;
+}
+
+function PlatformRegistry({ workspaces, onLifecycleChange }: { workspaces: BrokerageWorkspaceRecord[]; onLifecycleChange: (workspace: BrokerageWorkspaceRecord, next: string) => void }) {
+  const transitions: Record<BrokerageWorkspaceRecord['lifecycleState'], BrokerageWorkspaceRecord['lifecycleState'][]> = { Draft: ['Pilot', 'Suspended'], Pilot: ['Draft', 'Active', 'Suspended'], Active: ['Suspended'], Suspended: ['Pilot', 'Active'] };
+  return <section className="platform-stack"><div className="panel-heading"><div><p className="eyebrow">Durable registry</p><h2>{workspaces.length} brokerage workspace{workspaces.length === 1 ? '' : 's'}</h2></div><span className="muted">No operational records are created here.</span></div>{workspaces.length === 0 ? <EmptyState icon={Building2} title="No brokerage workspaces" body="Start guided onboarding to create the first registry record." /> : <div className="workspace-registry">{workspaces.map((workspace) => <article className="workspace-card" key={workspace.tenantId}><div className="workspace-card-heading"><div><p className="eyebrow">{workspace.tenantId}</p><h3>{workspace.tradingName}</h3><p>{workspace.legalName}</p></div><StatusBadge value={workspace.lifecycleState} /></div><dl className="definition-grid"><div><dt>Primary contact</dt><dd>{workspace.primaryContactName}<small>{workspace.primaryContactEmail}</small></dd></div><div><dt>Intended subdomain</dt><dd>{workspace.intendedSubdomain}.brokerpro.local</dd></div><div><dt>Branding</dt><dd>{workspace.branding.primaryColor} / {workspace.branding.accentColor}</dd></div><div><dt>Updated</dt><dd>{formatDate(workspace.updatedAt)}</dd></div></dl><div className="workspace-card-footer"><span className="muted">Activation dependencies outstanding</span><select aria-label={`Lifecycle for ${workspace.tradingName}`} value="" onChange={(event) => onLifecycleChange(workspace, event.target.value)}><option value="">Change lifecycle…</option>{transitions[workspace.lifecycleState].map((state) => <option key={state}>{state}</option>)}</select></div></article>)}</div>}</section>;
+}
+
+function OnboardingWizard({ onCreated, receipt }: { onCreated: (receipt: any) => void; receipt?: any }) {
+  const [step, setStep] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [form, setForm] = useState<any>({ legalName: '', tradingName: '', primaryContactName: '', primaryContactEmail: '', intendedSubdomain: '', primaryColor: '#000d22', accentColor: '#0F6E56', coBrandingText: 'Brokerage workspace', plannedBooks: '', initialAdministratorName: '', initialAdministratorEmail: '', initialAdministratorRole: 'Brokerage Administrator' });
+  const update = (key: string, value: string) => setForm((current: any) => ({ ...current, [key]: value }));
+  const steps = ['Brokerage identity', 'Branding', 'Books of business', 'Initial administrator', 'Review'];
+  const next = () => {
+    if (step === 0 && (!form.legalName || !form.tradingName || !form.primaryContactName || !form.primaryContactEmail || !form.intendedSubdomain)) { setError('Complete the brokerage identity fields before continuing.'); return; }
+    if (step === 3 && (!form.initialAdministratorName || !form.initialAdministratorEmail)) { setError('Capture the initial administrator details before continuing.'); return; }
+    setError(''); setStep((current) => Math.min(steps.length - 1, current + 1));
+  };
+  const submit = async () => {
+    setSaving(true); setError('');
+    try {
+      const result = await api.createBrokerageWorkspace({ legalName: form.legalName, tradingName: form.tradingName, primaryContactName: form.primaryContactName, primaryContactEmail: form.primaryContactEmail, intendedSubdomain: form.intendedSubdomain, branding: { primaryColor: form.primaryColor, accentColor: form.accentColor, coBrandingText: form.coBrandingText }, plannedBooks: form.plannedBooks.split(',').map((item: string) => item.trim()).filter(Boolean), initialAdministratorName: form.initialAdministratorName, initialAdministratorEmail: form.initialAdministratorEmail, initialAdministratorRole: form.initialAdministratorRole });
+      onCreated(result.provisioningReceipt);
+    } catch (err: any) { setError(err.message || 'The onboarding record could not be committed.'); }
+    finally { setSaving(false); }
+  };
+  if (receipt) return <section className="panel provisioning-receipt"><div className="receipt-icon"><CheckCircle2 size={28} /></div><p className="eyebrow">Immutable provisioning receipt</p><h2>{receipt.result}</h2><p>{receipt.message}</p><dl className="definition-grid"><div><dt>Receipt</dt><dd>{receipt.id}</dd></div><div><dt>Workspace ID</dt><dd>{receipt.workspaceId}</dd></div><div><dt>Correlation</dt><dd>{receipt.correlationId}</dd></div><div><dt>Activation dependencies</dt><dd>{receipt.activationDependencies.join(', ')}</dd></div></dl><Button variant="secondary" onClick={() => window.location.reload()}>Start another onboarding record</Button></section>;
+  return <section className="panel onboarding-panel"><div className="stepper">{steps.map((label, index) => <button key={label} className={index === step ? 'active' : index < step ? 'complete' : ''} onClick={() => index <= step && setStep(index)}><span>{index < step ? <Check size={14} /> : index + 1}</span>{label}</button>)}</div>{error && <InlineError message={error} />}<div className="form-section onboarding-form">{step === 0 && <><h2>Brokerage identity</h2><p className="muted">Create only the platform registry record. This does not provision DNS, identity or operational data.</p><label>Legal name<input value={form.legalName} onChange={(event) => update('legalName', event.target.value)} /></label><label>Trading name<input value={form.tradingName} onChange={(event) => update('tradingName', event.target.value)} /></label><div className="two-col"><label>Primary contact<input value={form.primaryContactName} onChange={(event) => update('primaryContactName', event.target.value)} /></label><label>Contact email<input type="email" value={form.primaryContactEmail} onChange={(event) => update('primaryContactEmail', event.target.value)} /></label></div><label>Intended subdomain<input value={form.intendedSubdomain} onChange={(event) => update('intendedSubdomain', event.target.value)} placeholder="example-brokers" /><small>The intended value is recorded only. DNS is not configured.</small></label></>}{step === 1 && <><h2>Branding</h2><p className="muted">Save the intended visual identity for the future brokerage workspace.</p><div className="two-col"><label>Primary colour<input type="color" value={form.primaryColor} onChange={(event) => update('primaryColor', event.target.value)} /></label><label>Accent colour<input type="color" value={form.accentColor} onChange={(event) => update('accentColor', event.target.value)} /></label></div><label>Co-branding text<input value={form.coBrandingText} onChange={(event) => update('coBrandingText', event.target.value)} /></label></>}{step === 2 && <><h2>Books of business</h2><p className="muted">Capture the intended setup plan. No book record is created until a brokerage administrator confirms it in the workspace.</p><label>Planned books, comma separated<textarea value={form.plannedBooks} onChange={(event) => update('plannedBooks', event.target.value)} placeholder="Commercial property, Fleet" /></label></>}{step === 3 && <><h2>Initial administrator</h2><p className="muted">Record the intended administrator for follow-up. An invitation is not sent from this control centre.</p><label>Name<input value={form.initialAdministratorName} onChange={(event) => update('initialAdministratorName', event.target.value)} /></label><label>Email<input type="email" value={form.initialAdministratorEmail} onChange={(event) => update('initialAdministratorEmail', event.target.value)} /></label><label>Intended role<input value={form.initialAdministratorRole} onChange={(event) => update('initialAdministratorRole', event.target.value)} /></label></>}{step === 4 && <><h2>Review and commit</h2><p className="callout"><Info size={16} /> Committing creates a durable brokerage registry record and an immutable receipt. It does not activate the workspace.</p><dl className="definition-grid"><div><dt>Brokerage</dt><dd>{form.tradingName}<small>{form.legalName}</small></dd></div><div><dt>Primary contact</dt><dd>{form.primaryContactName}<small>{form.primaryContactEmail}</small></dd></div><div><dt>Subdomain</dt><dd>{form.intendedSubdomain}.brokerpro.local</dd></div><div><dt>Initial administrator</dt><dd>{form.initialAdministratorName}<small>{form.initialAdministratorEmail}</small></dd></div></dl></>}</div><div className="form-navigation">{step > 0 && <Button variant="secondary" onClick={() => setStep((current) => current - 1)}><ArrowLeft size={16} /> Previous</Button>}{step < steps.length - 1 ? <Button onClick={next}>Continue <ArrowRight size={16} /></Button> : <Button onClick={submit} disabled={saving}>{saving ? 'Committing…' : 'Commit onboarding record'} <CheckCircle2 size={16} /></Button>}</div></section>;
+}
+
+function PlatformActivity({ entries }: { entries: PlatformActivityEntry[] }) {
+  return <section className="panel"><div className="panel-heading"><div><p className="eyebrow">Append-only ledger</p><h2>Platform activity</h2></div><span className="muted">Lifecycle and registry changes only</span></div>{entries.length === 0 ? <EmptyState icon={ClipboardList} title="No platform activity yet" body="Workspace creation and lifecycle changes will be recorded here." /> : <div className="timeline">{entries.map((entry) => <div className="timeline-event" key={entry.id}><span className="timeline-marker" /><div><strong>{entry.action}</strong><p>{entry.details}</p><small>{entry.actorName} · {formatDate(entry.timestamp)} · {entry.workspaceId} · {entry.correlationId}</small></div></div>)}</div>}</section>;
 }
 
 function NotificationDrawer({ notifications, onClose, onRefresh, navigate, setSelectedQuoteId, setSelectedClaimId }: any) {
@@ -486,7 +637,29 @@ function CommunicationsScreen({ workspace, refresh }: any) { const [tab, setTab]
 
 function CommunicationModal({ workspace, onClose, onSaved }: any) { const records = [...workspace.quotes.map((item: Quote) => ({ id: item.id, clientName: item.clientName, book: item.bookOfBusinessId })), ...workspace.claims.map((item: Claim) => ({ id: item.id, clientName: item.clientName, book: item.bookOfBusinessId })), ...workspace.clients.map((item: Client) => ({ id: item.id, clientName: item.name, book: item.bookOfBusinessId }))]; const [form, setForm] = useState<any>({ linkedRef: '', channel: 'Email draft', recipientDisplay: '', subject: '', body: '' }); const [error, setError] = useState(''); const [saving, setSaving] = useState(false); const submit = async (event: React.FormEvent) => { event.preventDefault(); const record = records.find((item) => item.id === form.linkedRef); setSaving(true); try { await api.createCommunication({ ...form, clientName: record?.clientName, bookOfBusinessId: record?.book }); await onSaved(); } catch (err: any) { setError(err.message); } finally { setSaving(false); } }; return <Modal title="New communication draft" onClose={onClose}><form className="stack-form" onSubmit={submit}><label>Linked record<select required value={form.linkedRef} onChange={(e) => setForm({ ...form, linkedRef: e.target.value })}><option value="">Select a record</option>{records.map((item) => <option key={item.id} value={item.id}>{item.id} · {item.clientName}</option>)}</select></label><label>Channel<select value={form.channel} onChange={(e) => setForm({ ...form, channel: e.target.value })}><option>Email draft</option><option>Phone note</option><option>BrokerPro note</option></select></label><label>Recipient display<input value={form.recipientDisplay} onChange={(e) => setForm({ ...form, recipientDisplay: e.target.value })} /></label><label>Subject<input value={form.subject} onChange={(e) => setForm({ ...form, subject: e.target.value })} /></label><label>Body<textarea required value={form.body} onChange={(e) => setForm({ ...form, body: e.target.value })} /></label><p className="callout"><Info size={16} /> Delivery integration is not configured. This record can be copied or downloaded; it cannot be sent from BrokerPro.</p>{error && <InlineError message={error} />}<div className="modal-actions"><Button variant="secondary" type="button" onClick={onClose}>Cancel</Button><Button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save draft'}</Button></div></form></Modal>; }
 
-function AdminScreen({ workspace, user, refresh }: any) { const [tab, setTab] = useState('Branding'); const [branding, setBranding] = useState(workspace.branding); const [brandingMessage, setBrandingMessage] = useState(''); const [ports, setPorts] = useState(workspace.ports); useEffect(() => setBranding(workspace.branding), [workspace.branding]); const saveBranding = async () => { try { const result = await api.updateBranding(branding); setBranding(result.branding); setBrandingMessage('Branding saved on the server.'); await refresh(); } catch (err: any) { setBrandingMessage(err.message || 'Branding save failed.'); } }; const loadPorts = async () => { try { setPorts(await api.getPorts()); } catch (err: any) { setBrandingMessage(err.message); } }; return <div className="content-stack"><PageHeader eyebrow="Administration" title="Brokerage Administration" description="Configuration is scoped to the current brokerage and uses existing server endpoints." /><div className="tab-bar">{['Branding', 'Staff', 'Books of business', 'SLA preferences', 'Integrations'].map((item) => <button className={tab === item ? 'active' : ''} key={item} onClick={() => { setTab(item); if (item === 'Integrations') loadPorts(); }}>{item}</button>)}</div>{tab === 'Branding' && <section className="panel admin-grid"><div className="stack-form"><label>Brokerage name<input value={branding.brokerageName} onChange={(e) => setBranding({ ...branding, brokerageName: e.target.value })} /></label><label>Logo URL<input value={branding.logoUrl} onChange={(e) => setBranding({ ...branding, logoUrl: e.target.value })} /></label><div className="two-col"><label>Primary colour<input type="color" value={branding.primaryColor} onChange={(e) => setBranding({ ...branding, primaryColor: e.target.value })} /></label><label>Accent colour<input type="color" value={branding.accentColor} onChange={(e) => setBranding({ ...branding, accentColor: e.target.value })} /></label></div><label>Co-branding text<input value={branding.coBrandingText} onChange={(e) => setBranding({ ...branding, coBrandingText: e.target.value })} /></label>{brandingMessage && <InlineError message={brandingMessage} /> }<Button onClick={saveBranding}><SaveIcon /> Save branding</Button></div><div className="branding-preview" style={{ '--preview-primary': branding.primaryColor, '--preview-accent': branding.accentColor } as React.CSSProperties}><p className="eyebrow">Live preview</p><div className="preview-brand"><span className="brand-mark small">BP</span><strong>{branding.brokerageName || 'Brokerage workspace'}</strong></div><div className="preview-card"><span style={{ background: branding.accentColor }} /> <div><strong>BrokerPro workspace</strong><small>{branding.coBrandingText}</small></div></div></div></section>}{tab === 'Staff' && <section className="panel">{workspace.staff.length ? <div className="responsive-table"><table><thead><tr><th>Staff</th><th>Status</th><th>Role</th><th>Assigned books</th></tr></thead><tbody>{workspace.staff.map((member: StaffMember) => <tr key={member.id}><td><strong>{member.name}</strong><small>{member.email}</small></td><td><StatusBadge value={member.status} /></td><td>{member.role}</td><td>{member.assignedBooks.join(', ') || 'None assigned'}</td></tr>)}</tbody></table></div> : <EmptyState icon={Users} title="No staff records" body="Staff membership records will appear when returned by the server." />}</section>}{tab === 'Books of business' && <section className="panel">{workspace.books.length ? <div className="responsive-table"><table><thead><tr><th>Book</th><th>Assigned staff</th><th>Client records</th><th>Quote records</th><th>Claim records</th></tr></thead><tbody>{workspace.books.map((book: BookOfBusiness) => <tr key={book.id}><td><strong>{book.name}</strong><small>{book.id}</small></td><td>{workspace.staff.filter((member: StaffMember) => member.assignedBooks.includes(book.id)).map((member: StaffMember) => member.name).join(', ') || 'Unassigned'}</td><td>{workspace.clients.filter((item: Client) => item.bookOfBusinessId === book.id).length}</td><td>{workspace.quotes.filter((item: Quote) => item.bookOfBusinessId === book.id).length}</td><td>{workspace.claims.filter((item: Claim) => item.bookOfBusinessId === book.id).length}</td></tr>)}</tbody></table></div> : <EmptyState icon={BriefcaseBusiness} title="No books of business" body="Book configuration is empty in the current server state." />}</section>}{tab === 'SLA preferences' && <SlaPanel preferences={workspace.sla} refresh={refresh} />}{tab === 'Integrations' && <section className="panel">{ports.length === 0 ? <EmptyState icon={Settings} title="No integration ports returned" body="Retry the administration screen when the server is available." /> : <div className="integration-list">{ports.map((port: NeutralIntegrationPort) => <div className="integration-card" key={port.id}><div><strong>{port.name}</strong><p>{port.responsibility}</p></div><div><StatusBadge value={port.status} /><small>{port.detail || 'The feature remains local until this port is configured.'}</small></div></div>)}</div>}</section>}</div>; }
+function BrokerageAdminScreen({ workspace, refresh }: any) {
+  const [tab, setTab] = useState('Branding');
+  const [branding, setBranding] = useState(workspace.branding);
+  const [message, setMessage] = useState('');
+  const [inviteForm, setInviteForm] = useState({ name: '', email: '', role: 'Senior Commercial Broker', assignedBooks: [] as string[] });
+  const [inviteResult, setInviteResult] = useState<any>();
+  const [newBookName, setNewBookName] = useState('');
+  const [bookAssignments, setBookAssignments] = useState<Record<string, string>>({});
+  const [portEdits, setPortEdits] = useState<Record<string, any>>({});
+  const [exceptionForm, setExceptionForm] = useState({ portId: workspace.ports[0]?.id || '', summary: '' });
+  const [exceptionMessage, setExceptionMessage] = useState('');
+  useEffect(() => { setBranding(workspace.branding); setPortEdits(Object.fromEntries(workspace.ports.map((port: NeutralIntegrationPort) => [port.id, { owner: port.owner || '', environment: port.environment || 'Not selected', metadataState: port.metadataState || 'Unconfigured', supportContact: port.supportContact || '' }]))); if (!exceptionForm.portId && workspace.ports[0]) setExceptionForm((current) => ({ ...current, portId: workspace.ports[0].id })); }, [workspace.branding, workspace.ports]);
+  const saveBranding = async () => { try { const result = await api.updateBranding(branding); setBranding(result.branding); setMessage('Branding saved on the server.'); await refresh(); } catch (err: any) { setMessage(err.message || 'Branding save failed.'); } };
+  const invite = async (event: React.FormEvent) => { event.preventDefault(); setMessage(''); try { const result = await api.inviteStaff(inviteForm); setInviteResult(result); setInviteForm({ name: '', email: '', role: 'Senior Commercial Broker', assignedBooks: [] }); await refresh(); } catch (err: any) { setMessage(err.message || 'Invitation was rejected by the server.'); } };
+  const updateStatus = async (member: StaffMember, status: StaffMember['status']) => { try { await api.updateStaffStatus(member.id, status); setMessage(`Status for ${member.name} confirmed by the server.`); await refresh(); } catch (err: any) { setMessage(err.message || 'Staff status update failed.'); } };
+  const createBook = async (event: React.FormEvent) => { event.preventDefault(); if (!newBookName.trim()) return; try { await api.createBook(newBookName.trim()); setNewBookName(''); setMessage('Book of business created on the server.'); await refresh(); } catch (err: any) { setMessage(err.message || 'Book creation failed.'); } };
+  const assignBook = async (book: BookOfBusiness) => { const staffId = bookAssignments[book.id]; if (!staffId) return; try { await api.assignBook(book.id, staffId); setMessage('Book assignment confirmed by the server.'); await refresh(); } catch (err: any) { setMessage(err.message || 'Book assignment failed.'); } };
+  const savePort = async (port: NeutralIntegrationPort) => { try { await api.updatePortMetadata(port.id, portEdits[port.id]); setMessage('Connector metadata saved. Port remains Integration Not Configured.'); await refresh(); } catch (err: any) { setMessage(err.message || 'Connector metadata update failed.'); } };
+  const queueException = async (event: React.FormEvent) => { event.preventDefault(); try { await api.createIntegrationException(exceptionForm); setExceptionForm((current) => ({ ...current, summary: '' })); setExceptionMessage('Exception queued on the server. No external message was delivered.'); await refresh(); } catch (err: any) { setExceptionMessage(err.message || 'Exception could not be queued.'); } };
+  return <div className="content-stack"><PageHeader eyebrow="Administration" title="Brokerage Administration" description="Server-confirmed membership, books and neutral connector metadata for this brokerage workspace." /><div className="tab-bar">{['Branding', 'Staff', 'Books of business', 'SLA preferences', 'Integrations'].map((item) => <button className={tab === item ? 'active' : ''} key={item} onClick={() => setTab(item)}>{item}</button>)}</div>{message && <InlineNotice message={message} />}{tab === 'Branding' && <section className="panel admin-grid"><div className="stack-form"><label>Brokerage name<input value={branding.brokerageName} onChange={(e) => setBranding({ ...branding, brokerageName: e.target.value })} /></label><label>Logo URL<input value={branding.logoUrl} onChange={(e) => setBranding({ ...branding, logoUrl: e.target.value })} /></label><div className="two-col"><label>Primary colour<input type="color" value={branding.primaryColor} onChange={(e) => setBranding({ ...branding, primaryColor: e.target.value })} /></label><label>Accent colour<input type="color" value={branding.accentColor} onChange={(e) => setBranding({ ...branding, accentColor: e.target.value })} /></label></div><label>Co-branding text<input value={branding.coBrandingText} onChange={(e) => setBranding({ ...branding, coBrandingText: e.target.value })} /></label><Button onClick={saveBranding}><Check size={16} /> Save branding</Button></div><div className="branding-preview" style={{ '--preview-primary': branding.primaryColor, '--preview-accent': branding.accentColor } as React.CSSProperties}><p className="eyebrow">Live preview</p><div className="preview-brand"><span className="brand-mark small">BP</span><strong>{branding.brokerageName || 'Brokerage workspace'}</strong></div><div className="preview-card"><span style={{ background: branding.accentColor }} /><div><strong>BrokerPro workspace</strong><small>{branding.coBrandingText}</small></div></div></div></section>}{tab === 'Staff' && <div className="admin-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">Membership</p><h2>Staff status</h2></div><UserPlus size={20} /></div><div className="responsive-table"><table><thead><tr><th>Staff</th><th>Status</th><th>Role</th><th>Assigned books</th></tr></thead><tbody>{workspace.staff.map((member: StaffMember) => <tr key={member.id}><td><strong>{member.name}</strong><small>{member.email}</small></td><td><select aria-label={`Status for ${member.name}`} value={member.status} onChange={(event) => updateStatus(member, event.target.value as StaffMember['status'])}><option>Active</option><option>Invited</option><option>Suspended</option></select></td><td>{member.role}</td><td>{member.assignedBooks.join(', ') || 'None assigned'}</td></tr>)}</tbody></table></div></section><section className="panel"><div className="panel-heading"><div><p className="eyebrow">Invitation</p><h2>Invite staff member</h2></div><Mail size={20} /></div><form className="stack-form" onSubmit={invite}><div className="two-col"><label>Name<input required value={inviteForm.name} onChange={(e) => setInviteForm({ ...inviteForm, name: e.target.value })} /></label><label>Email<input required type="email" value={inviteForm.email} onChange={(e) => setInviteForm({ ...inviteForm, email: e.target.value })} /></label></div><label>Role<select value={inviteForm.role} onChange={(e) => setInviteForm({ ...inviteForm, role: e.target.value })}><option>Senior Commercial Broker</option><option>Claims Liaison</option><option>Brokerage Administrator (HRS)</option><option>Auditor / Read-Only</option></select></label><label>Initial books<select multiple value={inviteForm.assignedBooks} onChange={(e) => setInviteForm({ ...inviteForm, assignedBooks: Array.from(e.target.selectedOptions).map((option) => option.value) })}>{workspace.books.map((book: BookOfBusiness) => <option key={book.id} value={book.id}>{book.name}</option>)}</select></label><Button type="submit">Create invitation</Button></form>{inviteResult && <div className="token-reveal"><InlineNotice message="Invitation created. Copy the token now; it is not returned again." /><label>Invitation token<input readOnly value={inviteResult.inviteToken} onFocus={(e) => e.currentTarget.select()} /></label><Button variant="secondary" onClick={() => navigator.clipboard?.writeText(inviteResult.inviteToken)}>Copy token</Button></div>}</section></div>}{tab === 'Books of business' && <div className="admin-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">Portfolio structure</p><h2>Books of business</h2></div><BriefcaseBusiness size={20} /></div><form className="inline-form" onSubmit={createBook}><input aria-label="New book name" placeholder="New book name" value={newBookName} onChange={(e) => setNewBookName(e.target.value)} /><Button type="submit"><Plus size={16} /> Create book</Button></form><div className="responsive-table"><table><thead><tr><th>Book</th><th>Assigned staff</th><th>Records</th><th>Confirm assignment</th></tr></thead><tbody>{workspace.books.map((book: BookOfBusiness) => <tr key={book.id}><td><strong>{book.name}</strong><small>{book.id}</small></td><td>{workspace.staff.filter((member: StaffMember) => member.assignedBooks.includes(book.id)).map((member: StaffMember) => member.name).join(', ') || 'Unassigned'}</td><td>{workspace.clients.filter((item: Client) => item.bookOfBusinessId === book.id).length} clients · {workspace.quotes.filter((item: Quote) => item.bookOfBusinessId === book.id).length} quotes · {workspace.claims.filter((item: Claim) => item.bookOfBusinessId === book.id).length} claims</td><td><select aria-label={`Assign ${book.name}`} value={bookAssignments[book.id] || ''} onChange={(e) => setBookAssignments({ ...bookAssignments, [book.id]: e.target.value })}><option value="">Select staff</option>{workspace.staff.filter((member: StaffMember) => member.status !== 'Suspended').map((member: StaffMember) => <option key={member.id} value={member.id}>{member.name}</option>)}</select><button className="micro-button" disabled={!bookAssignments[book.id]} onClick={() => assignBook(book)}>Confirm</button></td></tr>)}</tbody></table></div></section></div>}{tab === 'SLA preferences' && <SlaPanel preferences={workspace.sla} refresh={refresh} />}{tab === 'Integrations' && <div className="admin-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">Neutral ports</p><h2>Connector metadata</h2></div><StatusBadge value="Integration Not Configured" /></div><p className="callout"><Info size={16} /> Metadata is administrative only. No email, policy, claims, underwriting, document, notification or payment operation is sent externally.</p><div className="integration-metadata-list">{workspace.ports.map((port: NeutralIntegrationPort) => <div className="integration-metadata-row" key={port.id}><div><strong>{port.name}</strong><small>{port.responsibility}</small><StatusBadge value={port.status} /></div><div className="integration-metadata-form"><input aria-label={`Owner for ${port.name}`} placeholder="Owner" value={portEdits[port.id]?.owner || ''} onChange={(e) => setPortEdits({ ...portEdits, [port.id]: { ...portEdits[port.id], owner: e.target.value } })} /><select aria-label={`Environment for ${port.name}`} value={portEdits[port.id]?.environment || 'Not selected'} onChange={(e) => setPortEdits({ ...portEdits, [port.id]: { ...portEdits[port.id], environment: e.target.value } })}><option>Not selected</option><option>Sandbox</option><option>Pilot</option><option>Production</option></select><select aria-label={`Metadata state for ${port.name}`} value={portEdits[port.id]?.metadataState || 'Unconfigured'} onChange={(e) => setPortEdits({ ...portEdits, [port.id]: { ...portEdits[port.id], metadataState: e.target.value } })}><option>Unconfigured</option><option>Standby</option><option>Exception</option></select><input aria-label={`Support contact for ${port.name}`} placeholder="Support contact" value={portEdits[port.id]?.supportContact || ''} onChange={(e) => setPortEdits({ ...portEdits, [port.id]: { ...portEdits[port.id], supportContact: e.target.value } })} /><Button variant="secondary" onClick={() => savePort(port)}>Save metadata</Button><small>Last checked: {port.lastCheckedAt ? formatDate(port.lastCheckedAt) : 'Not checked'}</small></div></div>)}</div></section><section className="panel"><div className="panel-heading"><div><p className="eyebrow">Exception queue</p><h2>Integration exceptions</h2></div><ClipboardList size={20} /></div>{exceptionMessage && <InlineNotice message={exceptionMessage} />}<form className="inline-form" onSubmit={queueException}><select aria-label="Exception port" value={exceptionForm.portId} onChange={(e) => setExceptionForm({ ...exceptionForm, portId: e.target.value })}>{workspace.ports.map((port: NeutralIntegrationPort) => <option key={port.id} value={port.id}>{port.name}</option>)}</select><input required aria-label="Exception summary" placeholder="Exception summary" value={exceptionForm.summary} onChange={(e) => setExceptionForm({ ...exceptionForm, summary: e.target.value })} /><Button type="submit">Queue exception</Button></form>{workspace.integrationExceptions.length === 0 ? <EmptyState icon={CheckCircle2} title="No integration exceptions" body="Exceptions will remain local and carry a correlation reference." /> : <div className="responsive-table"><table><thead><tr><th>Exception</th><th>Port</th><th>Correlation</th><th>State</th></tr></thead><tbody>{workspace.integrationExceptions.map((item: IntegrationException) => <tr key={item.id}><td><strong>{item.id}</strong><small>{item.summary}</small></td><td>{workspace.ports.find((port: NeutralIntegrationPort) => port.id === item.portId)?.name || item.portId}</td><td>{item.correlationId}</td><td><select aria-label={`State for ${item.id}`} value={item.state} onChange={async (e) => { try { await api.updateIntegrationExceptionState(item.id, e.target.value as IntegrationException['state']); await refresh(); } catch (err: any) { setExceptionMessage(err.message); } }}><option>Open</option><option>Acknowledged</option><option>Resolved</option></select></td></tr>)}</tbody></table></div>}</section></div>}</div>;
+}
+
+function AdminScreen({ workspace, user, refresh }: any) { return <BrokerageAdminScreen workspace={workspace} user={user} refresh={refresh} />; }
 
 function SaveIcon() { return <Check size={16} />; }
 function SlaPanel({ preferences, refresh }: any) { const [form, setForm] = useState(preferences); const [message, setMessage] = useState('Local-only settings are persisted by the prototype server.'); const save = async () => { try { await api.updateSlaPreferences(form); setMessage('SLA preferences saved on the server.'); await refresh(); } catch (err: any) { setMessage(err.message); } }; return <section className="panel stack-form"><p className="callout"><Info size={16} /> {message}</p><div className="two-col"><label>Urgent threshold (hours)<input type="number" min="0" value={form.urgentThresholdHours} onChange={(e) => setForm({ ...form, urgentThresholdHours: Number(e.target.value) })} /></label><label>Overdue threshold (hours)<input type="number" min="0" value={form.overdueThresholdHours} onChange={(e) => setForm({ ...form, overdueThresholdHours: Number(e.target.value) })} /></label><label>Renewal warning window (days)<input type="number" min="0" value={form.renewalWarningDays} onChange={(e) => setForm({ ...form, renewalWarningDays: Number(e.target.value) })} /></label><label>Dashboard priority ordering<select value={form.dashboardPriorityOrdering} onChange={(e) => setForm({ ...form, dashboardPriorityOrdering: e.target.value })}><option value="urgent-first">Urgent first</option><option value="date-first">Date first</option></select></label></div><Button onClick={save}><Check size={16} /> Save preferences</Button></section>; }
