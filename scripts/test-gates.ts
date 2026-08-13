@@ -5,6 +5,8 @@ import { Server } from 'http';
 
 const platformTestPassword = process.env.BROKERPRO_PLATFORM_PASSWORD || `test-platform-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 process.env.BROKERPRO_PLATFORM_PASSWORD = platformTestPassword;
+const connectorTestKey = `test-connector-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+process.env.BROKERPRO_CONNECTOR_KEY = connectorTestKey;
 
 type TestResult = { name: string; passed: boolean; detail: string };
 
@@ -131,6 +133,74 @@ async function runPhaseTwoTests() {
     const portsAfterMetadata = await request('/tenant/ports', {}, token).then((response) => response.json());
     const exceptionsAfterQueue = await request('/tenant/integration-exceptions', {}, token).then((response) => response.json());
     assert(metadataResponse.status === 200 && portsAfterMetadata.find((port: any) => port.id === 'PORT-01')?.status === 'Integration Not Configured' && exceptionResponse.status === 201 && exceptionsAfterQueue[0]?.correlationId, 'Neutral metadata and exception queue', 'Connector metadata and correlation-backed exceptions remain local while every port stays Integration Not Configured.');
+
+    const blockedOverview = await request('/exchange/overview', {}, token).then((response) => response.json());
+    const initialReceiptWording = quote.submissionLedgerRef.receiptWording;
+    assert(blockedOverview.outbox.length === 2 && blockedOverview.outbox.every((event: any) => event.state === 'Blocked') && blockedOverview.summary.blocked === 2, 'Durable fail-closed submission outbox', 'Quote and FNOL recording created durable outbox events while disabled connectors remained blocked without false delivery.');
+
+    const disabledConnectorClaim = await request('/exchange/connector/outbox/claim', { method: 'POST', body: JSON.stringify({ limit: 10 }) }, connectorTestKey);
+    const incompleteActivation = await request('/tenant/ports/PORT-02/connection', { method: 'PATCH', body: JSON.stringify({ enabled: true }) }, token);
+    assert(disabledConnectorClaim.status === 503 && incompleteActivation.status === 409, 'Connector activation fails closed', 'Connector claims returned 503 while disabled and activation was rejected until required metadata was complete.');
+
+    for (const portId of ['PORT-01', 'PORT-02', 'PORT-04', 'PORT-06']) {
+      await request(`/tenant/ports/${portId}/metadata`, { method: 'PATCH', body: JSON.stringify({ owner: 'Neutral integration owner', environment: 'Pilot', metadataState: 'Standby', supportContact: 'integration-support@example.test' }) }, token);
+    }
+    const activationResponses = await Promise.all(['PORT-01', 'PORT-02', 'PORT-04', 'PORT-06'].map((portId) => request(`/tenant/ports/${portId}/connection`, { method: 'PATCH', body: JSON.stringify({ enabled: true }) }, token)));
+    const configuredPorts = await request('/tenant/ports', {}, token).then((response) => response.json());
+    assert(activationResponses.every((response) => response.status === 200) && configuredPorts.filter((port: any) => ['PORT-01', 'PORT-02', 'PORT-04', 'PORT-06'].includes(port.id)).every((port: any) => port.status === 'Configured' && port.connectionState === 'Enabled') && configuredPorts.filter((port: any) => !['PORT-01', 'PORT-02', 'PORT-04', 'PORT-06'].includes(port.id)).every((port: any) => port.status === 'Integration Not Configured' && port.connectionState === 'Disabled'), 'Explicit neutral connector activation', 'Only metadata-complete Phase 4 ports were explicitly enabled while all unsupported ports stayed disabled.');
+
+    const blockedEvents = blockedOverview.outbox as any[];
+    const requeueResponses = await Promise.all(blockedEvents.map((event) => request(`/exchange/outbox/${event.id}/requeue`, { method: 'POST' }, token)));
+    const unclaimedAcknowledgement = await request('/exchange/connector/acknowledgements', { method: 'POST', body: JSON.stringify({ outboxEventId: blockedEvents[0].id, idempotencyKey: 'ACK-BEFORE-CLAIM', externalReference: 'INVALID-EARLY-ACK', acknowledgedAt: '2026-08-13T07:59:00.000Z' }) }, connectorTestKey);
+    const unauthorizedClaim = await request('/exchange/connector/outbox/claim', { method: 'POST', body: JSON.stringify({ limit: 10 }) }, 'wrong-connector-key');
+    const claimedResponse = await request('/exchange/connector/outbox/claim', { method: 'POST', body: JSON.stringify({ limit: 10 }) }, connectorTestKey);
+    const claimed = await claimedResponse.json();
+    assert(requeueResponses.every((response) => response.status === 200) && unclaimedAcknowledgement.status === 409 && unauthorizedClaim.status === 401 && claimedResponse.status === 200 && claimed.events.length === 2 && claimed.events.every((event: any) => event.state === 'Awaiting Acknowledgement'), 'Authenticated outbox claim', 'Early acknowledgement was rejected; requeued events were claimed once by the authenticated neutral connector and moved only to Awaiting Acknowledgement.');
+
+    const acknowledgementBodies = claimed.events.map((event: any, index: number) => ({ outboxEventId: event.id, idempotencyKey: `ACK-IDEMP-${index}`, externalReference: `PROC-REF-${index}`, acknowledgedAt: '2026-08-13T08:00:00.000Z' }));
+    const acknowledgementResponses = await Promise.all(acknowledgementBodies.map((body: any) => request('/exchange/connector/acknowledgements', { method: 'POST', body: JSON.stringify(body) }, connectorTestKey)));
+    const acknowledgementReplay = await request('/exchange/connector/acknowledgements', { method: 'POST', body: JSON.stringify(acknowledgementBodies[0]) }, connectorTestKey);
+    const acknowledgementConflict = await request('/exchange/connector/acknowledgements', { method: 'POST', body: JSON.stringify({ ...acknowledgementBodies[0], externalReference: 'MUTATED-REF' }) }, connectorTestKey);
+    const acknowledgedQuote = await request(`/quotes/${quote.id}`, {}, token).then((response) => response.json());
+    assert(acknowledgementResponses.every((response) => response.status === 201) && acknowledgementReplay.status === 200 && (await acknowledgementReplay.json()).duplicate === true && acknowledgementConflict.status === 409 && acknowledgedQuote.submissionLedgerRef.deliveryState === 'Acknowledged' && acknowledgedQuote.submissionLedgerRef.receiptWording === initialReceiptWording, 'Idempotent acknowledgement and immutable receipt', 'Acknowledgements were replay-safe, mutated keys conflicted, delivery state advanced only on acknowledgement and initial receipt wording remained immutable.');
+
+    const quoteStatusBody = { recordType: 'quote', recordId: quote.id, idempotencyKey: 'STATUS-IDEMP-2', sequence: 2, status: 'Under review', occurredAt: '2026-08-13T08:05:00.000Z', externalReference: 'PROC-REF-0' };
+    const appliedStatus = await request('/exchange/connector/status-events', { method: 'POST', body: JSON.stringify(quoteStatusBody) }, connectorTestKey);
+    const duplicateStatus = await request('/exchange/connector/status-events', { method: 'POST', body: JSON.stringify(quoteStatusBody) }, connectorTestKey);
+    const staleStatus = await request('/exchange/connector/status-events', { method: 'POST', body: JSON.stringify({ ...quoteStatusBody, idempotencyKey: 'STATUS-IDEMP-1', sequence: 1, status: 'Ready for internal review' }) }, connectorTestKey);
+    const statusConflict = await request('/exchange/connector/status-events', { method: 'POST', body: JSON.stringify({ ...quoteStatusBody, status: 'Terms received' }) }, connectorTestKey);
+    const statusUpdatedQuote = await request(`/quotes/${quote.id}`, {}, token).then((response) => response.json());
+    assert(appliedStatus.status === 201 && duplicateStatus.status === 200 && (await duplicateStatus.json()).duplicate === true && staleStatus.status === 202 && (await staleStatus.json()).event.disposition === 'Stale' && statusConflict.status === 409 && statusUpdatedQuote.status === 'Under review', 'Sequenced idempotent status feed', 'A newer broker-safe status applied, exact replay was harmless, stale sequence was recorded without regression and mutated idempotency conflicted.');
+
+    const matchedEmailBody = { messageId: 'MSG-PHASE4-001', idempotencyKey: 'EMAIL-IDEMP-001', subject: `Update for ${quote.id}`, senderDisplay: 'Processing mailbox', receivedAt: '2026-08-13T08:10:00.000Z' };
+    const matchedEmail = await request('/exchange/connector/email-intake', { method: 'POST', body: JSON.stringify(matchedEmailBody) }, connectorTestKey);
+    const duplicateEmail = await request('/exchange/connector/email-intake', { method: 'POST', body: JSON.stringify(matchedEmailBody) }, connectorTestKey);
+    const emailConflict = await request('/exchange/connector/email-intake', { method: 'POST', body: JSON.stringify({ ...matchedEmailBody, subject: 'Mutated subject' }) }, connectorTestKey);
+    const unmatchedEmail = await request('/exchange/connector/email-intake', { method: 'POST', body: JSON.stringify({ messageId: 'MSG-PHASE4-002', idempotencyKey: 'EMAIL-IDEMP-002', subject: 'No matching reference', senderDisplay: 'Processing mailbox', receivedAt: '2026-08-13T08:11:00.000Z' }) }, connectorTestKey);
+    const rejectedEmailBody = await request('/exchange/connector/email-intake', { method: 'POST', body: JSON.stringify({ messageId: 'MSG-PHASE4-003', idempotencyKey: 'EMAIL-IDEMP-003', subject: `Body rejection ${quote.id}`, bodyText: 'This message body must not be stored.' }) }, connectorTestKey);
+    assert(matchedEmail.status === 201 && (await matchedEmail.json()).emailIntake.state === 'Matched' && duplicateEmail.status === 200 && (await duplicateEmail.json()).duplicate === true && emailConflict.status === 409 && unmatchedEmail.status === 201 && (await unmatchedEmail.json()).emailIntake.state === 'Unmatched' && rejectedEmailBody.status === 400, 'Email intake reconciliation and deduplication', 'Email metadata matched deterministically, replay was harmless, mutation conflicted, unmatched metadata entered reconciliation and message bodies were rejected.');
+
+    const scopedLoginResponse = await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: 'STF-02', password: 'BrokerPro2026!' }) });
+    const scopedToken = (await scopedLoginResponse.json()).token;
+    const scopedOverview = await request('/exchange/overview', {}, scopedToken).then((response) => response.json());
+    assert(scopedLoginResponse.status === 200 && scopedOverview.outbox.length === 0 && scopedOverview.emailIntake.length === 0, 'Book-scoped exchange visibility', 'A non-admin broker could not see outbox, acknowledgement, status or unmatched email records outside assigned books.');
+
+    const laterQuoteResponse = await request('/quotes', { method: 'POST', body: JSON.stringify({ idempotencyKey: 'PHASE4-LATER-QUOTE', quoteData: { clientName: client.name, bookOfBusinessId: 'BOK-01', productLine: 'Commercial property', riskProfile: 'Standard' } }) }, token);
+    const laterQuote = (await laterQuoteResponse.json()).quote;
+    const laterClaimResponse = await request('/exchange/connector/outbox/claim', { method: 'POST', body: JSON.stringify({ recordTypes: ['quote'], limit: 1 }) }, connectorTestKey);
+    const laterClaimed = (await laterClaimResponse.json()).events[0];
+    db.update((data) => { data.exchangeOutbox = data.exchangeOutbox.map((event) => event.id === laterClaimed.id ? { ...event, lastAttemptAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' } : event); });
+    const reconciliationResponse = await request('/exchange/reconcile', { method: 'POST' }, token);
+    const reconciliationResult = await reconciliationResponse.json();
+    const overviewAfterReconciliation = await request('/exchange/overview', {}, token).then((response) => response.json());
+    const requeueAfterReconciliation = await request(`/exchange/outbox/${laterClaimed.id}/requeue`, { method: 'POST' }, token);
+    assert(laterQuoteResponse.status === 201 && laterQuote.submissionLedgerRef.deliveryState === 'Queued' && reconciliationResponse.status === 200 && reconciliationResult.flagged === 1 && overviewAfterReconciliation.outbox.find((event: any) => event.id === laterClaimed.id)?.state === 'Reconciliation Required' && requeueAfterReconciliation.status === 200, 'No-submission-missed reconciliation control', 'An overdue unacknowledged handoff was flagged deterministically and could be explicitly requeued by an administrator.');
+
+    const disableQuotePort = await request('/tenant/ports/PORT-01/connection', { method: 'PATCH', body: JSON.stringify({ enabled: false }) }, token);
+    const failClosedQuoteResponse = await request('/quotes', { method: 'POST', body: JSON.stringify({ idempotencyKey: 'PHASE4-DISABLED-QUOTE', quoteData: { clientName: client.name, bookOfBusinessId: 'BOK-01', productLine: 'Commercial property', riskProfile: 'Standard' } }) }, token);
+    const failClosedQuote = (await failClosedQuoteResponse.json()).quote;
+    const finalOverview = await request('/exchange/overview', {}, token).then((response) => response.json());
+    assert(disableQuotePort.status === 200 && failClosedQuoteResponse.status === 201 && failClosedQuote.submissionLedgerRef.deliveryState === 'Integration Not Configured' && finalOverview.outbox.find((event: any) => event.recordId === failClosedQuote.id)?.state === 'Blocked', 'Runtime connector disable returns to fail-closed state', 'Disabling the quote port immediately returned new submissions to truthful blocked state without losing their durable outbox record.');
   } finally {
     db.resetForTest();
     server.close();

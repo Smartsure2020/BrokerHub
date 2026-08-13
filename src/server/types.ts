@@ -24,8 +24,8 @@ export interface SignedDocToken {
 
 export interface IntegrationPortResult {
   portName: string;
-  status: 'Integration Not Configured';
-  failClosed: true;
+  status: 'Integration Not Configured' | 'Configured';
+  failClosed: boolean;
   responsibility: string;
   lastHealthCheck: string;
   detail: string;

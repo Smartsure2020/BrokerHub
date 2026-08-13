@@ -122,7 +122,8 @@
       "status": "Integration Not Configured",
       "lastHealthCheck": "",
       "environment": "Not selected",
-      "metadataState": "Unconfigured"
+      "metadataState": "Unconfigured",
+      "connectionState": "Disabled"
     },
     {
       "id": "PORT-02",
@@ -131,7 +132,8 @@
       "status": "Integration Not Configured",
       "lastHealthCheck": "",
       "environment": "Not selected",
-      "metadataState": "Unconfigured"
+      "metadataState": "Unconfigured",
+      "connectionState": "Disabled"
     },
     {
       "id": "PORT-03",
@@ -140,7 +142,8 @@
       "status": "Integration Not Configured",
       "lastHealthCheck": "",
       "environment": "Not selected",
-      "metadataState": "Unconfigured"
+      "metadataState": "Unconfigured",
+      "connectionState": "Disabled"
     },
     {
       "id": "PORT-04",
@@ -149,7 +152,8 @@
       "status": "Integration Not Configured",
       "lastHealthCheck": "",
       "environment": "Not selected",
-      "metadataState": "Unconfigured"
+      "metadataState": "Unconfigured",
+      "connectionState": "Disabled"
     },
     {
       "id": "PORT-05",
@@ -158,7 +162,8 @@
       "status": "Integration Not Configured",
       "lastHealthCheck": "",
       "environment": "Not selected",
-      "metadataState": "Unconfigured"
+      "metadataState": "Unconfigured",
+      "connectionState": "Disabled"
     },
     {
       "id": "PORT-06",
@@ -167,7 +172,8 @@
       "status": "Integration Not Configured",
       "lastHealthCheck": "",
       "environment": "Not selected",
-      "metadataState": "Unconfigured"
+      "metadataState": "Unconfigured",
+      "connectionState": "Disabled"
     },
     {
       "id": "PORT-07",
@@ -176,7 +182,8 @@
       "status": "Integration Not Configured",
       "lastHealthCheck": "",
       "environment": "Not selected",
-      "metadataState": "Unconfigured"
+      "metadataState": "Unconfigured",
+      "connectionState": "Disabled"
     }
   ],
   "clients": [],
@@ -233,5 +240,9 @@
   ],
   "platformActivity": [],
   "provisioningReceipts": [],
-  "integrationExceptions": []
+  "integrationExceptions": [],
+  "exchangeOutbox": [],
+  "exchangeAcknowledgements": [],
+  "exchangeStatusEvents": [],
+  "emailIntakeRecords": []
 }

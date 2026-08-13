@@ -11,7 +11,7 @@ import {
   DraftItem,
   NotificationItem,
   CommunicationDraft
-  , PlatformUser, BrokerageWorkspaceRecord, PlatformActivityEntry, ProvisioningReceipt, IntegrationException
+  , PlatformUser, BrokerageWorkspaceRecord, PlatformActivityEntry, ProvisioningReceipt, IntegrationException, ExchangeOverview
 } from '../types';
 
 let activeUserId = localStorage.getItem('brokerpro_user_id') || '';
@@ -129,9 +129,15 @@ export const api = {
   // Neutral Ports
   getPorts: () => fetchApi<NeutralIntegrationPort[]>('/tenant/ports'),
   updatePortMetadata: (id: string, data: Partial<NeutralIntegrationPort>) => fetchApi<NeutralIntegrationPort>(`/tenant/ports/${id}/metadata`, { method: 'PATCH', body: JSON.stringify(data) }),
+  updatePortConnection: (id: string, enabled: boolean) => fetchApi<NeutralIntegrationPort>(`/tenant/ports/${id}/connection`, { method: 'PATCH', body: JSON.stringify({ enabled }) }),
   getIntegrationExceptions: () => fetchApi<IntegrationException[]>('/tenant/integration-exceptions'),
   createIntegrationException: (data: Partial<IntegrationException>) => fetchApi<IntegrationException>('/tenant/integration-exceptions', { method: 'POST', body: JSON.stringify(data) }),
   updateIntegrationExceptionState: (id: string, state: IntegrationException['state']) => fetchApi<IntegrationException>(`/tenant/integration-exceptions/${id}/state`, { method: 'PATCH', body: JSON.stringify({ state }) }),
+
+  // Neutral submission exchange and reconciliation
+  getExchangeOverview: () => fetchApi<ExchangeOverview>('/exchange/overview'),
+  runExchangeReconciliation: () => fetchApi<{ checked: number; flagged: number; eventIds: string[] }>('/exchange/reconcile', { method: 'POST' }),
+  requeueExchangeEvent: (id: string) => fetchApi<any>(`/exchange/outbox/${id}/requeue`, { method: 'POST' }),
 
   // Staff & Membership
   getStaff: () => fetchApi<StaffMember[]>('/staff'),

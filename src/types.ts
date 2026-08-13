@@ -14,6 +14,7 @@ export type ViewTab =
   | 'claim-detail'
   | 'documents' 
   | 'communications'
+  | 'exchange'
   | 'brokerage-admin'
   | 'brokerage-team'
   | 'team-workload'
@@ -22,6 +23,9 @@ export type ViewTab =
 
 export type PlatformWorkspaceLifecycle = 'Draft' | 'Pilot' | 'Active' | 'Suspended';
 export type IntegrationMetadataState = 'Unconfigured' | 'Standby' | 'Exception';
+export type IntegrationConnectionState = 'Disabled' | 'Enabled';
+export type ExchangeOutboxState = 'Blocked' | 'Queued' | 'Awaiting Acknowledgement' | 'Acknowledged' | 'Failed' | 'Reconciliation Required';
+export type ExchangeRecordType = 'quote' | 'claim';
 
 export type UserRole = 
   | 'Brokerage Administrator (HRS)'
@@ -114,11 +118,11 @@ export interface SubmissionLedgerEntry {
   submissionId: string; // e.g. SUB-HRS-2026-00428
   tenantId: string; // hrs-insurance
   submissionType: 'quote' | 'claim';
-  submissionState: 'Draft' | 'Submitted' | 'Recorded' | 'Routing' | 'Exception';
+  submissionState: 'Draft' | 'Submitted' | 'Recorded' | 'Routing' | 'Acknowledged' | 'Exception';
   receivedAt: string; // ISO string
   correlationId: string;
   idempotencyKey: string;
-  deliveryState: 'Integration Not Configured' | 'Pending' | 'Delivered' | 'Failed';
+  deliveryState: 'Integration Not Configured' | 'Queued' | 'Awaiting Acknowledgement' | 'Acknowledged' | 'Failed' | 'Reconciliation Required';
   brokerStatus: string; // Confirmed external BrokerPro status
   receiptWording: string;
 }
@@ -290,7 +294,7 @@ export interface NeutralIntegrationPort {
   id: string;
   name: string;
   responsibility: string;
-  status: 'Integration Not Configured';
+  status: 'Integration Not Configured' | 'Configured';
   lastHealthCheck: string;
   detail?: string;
   owner?: string;
@@ -298,6 +302,7 @@ export interface NeutralIntegrationPort {
   metadataState?: IntegrationMetadataState;
   lastCheckedAt?: string;
   supportContact?: string;
+  connectionState?: IntegrationConnectionState;
 }
 
 export interface IntegrationException {
@@ -307,6 +312,103 @@ export interface IntegrationException {
   occurredAt: string;
   summary: string;
   state: 'Open' | 'Acknowledged' | 'Resolved';
+}
+
+export interface ExchangeOutboxEvent {
+  id: string;
+  tenantId: string;
+  portId: 'PORT-01' | 'PORT-02';
+  recordType: ExchangeRecordType;
+  recordId: string;
+  submissionId: string;
+  bookOfBusinessId: string;
+  correlationId: string;
+  idempotencyKey: string;
+  payloadHash: string;
+  schemaVersion: '1.0';
+  payload: {
+    recordId: string;
+    submissionId: string;
+    recordType: ExchangeRecordType;
+    clientName: string;
+    category: string;
+    bookOfBusinessId: string;
+    documentRefs: string[];
+  };
+  state: ExchangeOutboxState;
+  createdAt: string;
+  updatedAt: string;
+  attemptCount: number;
+  lastAttemptAt?: string;
+  acknowledgedAt?: string;
+  externalReference?: string;
+  lastError?: string;
+}
+
+export interface ExchangeAcknowledgement {
+  id: string;
+  tenantId: string;
+  outboxEventId: string;
+  recordId: string;
+  bookOfBusinessId: string;
+  correlationId: string;
+  idempotencyKey: string;
+  payloadHash: string;
+  externalReference: string;
+  acknowledgedAt: string;
+  receivedAt: string;
+}
+
+export interface ExchangeStatusEvent {
+  id: string;
+  tenantId: string;
+  recordType: ExchangeRecordType;
+  recordId: string;
+  bookOfBusinessId: string;
+  correlationId: string;
+  idempotencyKey: string;
+  payloadHash: string;
+  externalReference?: string;
+  sequence: number;
+  status: string;
+  occurredAt: string;
+  receivedAt: string;
+  disposition: 'Applied' | 'Duplicate' | 'Stale';
+}
+
+export interface EmailIntakeRecord {
+  id: string;
+  tenantId: string;
+  messageId: string;
+  idempotencyKey: string;
+  payloadHash: string;
+  correlationId: string;
+  subject: string;
+  senderDisplay: string;
+  receivedAt: string;
+  recordedAt: string;
+  linkedRecordId?: string;
+  linkedRecordType?: ExchangeRecordType | 'policy' | 'client';
+  bookOfBusinessId?: string;
+  state: 'Matched' | 'Unmatched';
+}
+
+export interface ExchangeOverview {
+  summary: {
+    total: number;
+    blocked: number;
+    queued: number;
+    awaitingAcknowledgement: number;
+    acknowledged: number;
+    failed: number;
+    reconciliationRequired: number;
+    unmatchedEmail: number;
+    attentionRequired: number;
+  };
+  outbox: ExchangeOutboxEvent[];
+  acknowledgements: ExchangeAcknowledgement[];
+  statusEvents: ExchangeStatusEvent[];
+  emailIntake: EmailIntakeRecord[];
 }
 
 export interface NotificationItem {
