@@ -1,20 +1,24 @@
-import { db } from '../src/server/db.js';
 import { Server } from 'http';
-import { getMobileNavigationA11yState } from '../src/lib/mobileNavigationA11y.js';
-import { createBrokerProApp } from '../src/server/app.js';
-import { hashPassword } from '../src/server/security/credentials.js';
-import { resetAuthLimitersForTest } from '../src/server/routes/apiRouter.js';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { spawnSync } from 'child_process';
 
+const testDataDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'brokerpro-test-data-'));
+process.env.BROKERPRO_DATA_DIR = testDataDirectory;
 const platformTestPassword = process.env.BROKERPRO_PLATFORM_PASSWORD || `test-platform-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 process.env.BROKERPRO_PLATFORM_PASSWORD = platformTestPassword;
-const brokerageTestPassword = 'BrokerPro2026!';
+const brokerageTestPassword = 'Phase5Bootstrap2026!';
+const legacyPrototypePassword = 'BrokerPro2026!';
 process.env.BROKERPRO_BOOTSTRAP_ADMIN_PASSWORD = brokerageTestPassword;
 const connectorTestKey = `test-connector-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 process.env.BROKERPRO_CONNECTOR_KEY = connectorTestKey;
+
+const { db, migrateLegacyCredentials } = await import('../src/server/db.js');
+const { getMobileNavigationA11yState } = await import('../src/lib/mobileNavigationA11y.js');
+const { createBrokerProApp } = await import('../src/server/app.js');
+const { hashPassword } = await import('../src/server/security/credentials.js');
+const { resetAuthLimitersForTest } = await import('../src/server/routes/apiRouter.js');
 
 type TestResult = { name: string; passed: boolean; detail: string };
 type TestSession = { cookie: string; csrfToken: string };
@@ -50,6 +54,13 @@ async function runPhaseTwoTests() {
     db.resetForTest();
     resetAuthLimitersForTest();
 
+    db.update((data) => {
+      data.staff = data.staff.map((member) => member.id === 'STF-01'
+        ? { ...member, passwordHash: hashPassword(legacyPrototypePassword) }
+        : { ...member, password: legacyPrototypePassword });
+      migrateLegacyCredentials(data);
+    });
+
     // Regression: QA-001 — closed mobile navigation remained exposed to assistive technology.
     // Found by /qa on 2026-08-13
     // Report: .gstack/qa-reports/qa-report-brokerhub-production-up-railway-app-2026-08-13.md
@@ -58,11 +69,13 @@ async function runPhaseTwoTests() {
     const closedDesktopNavigation = getMobileNavigationA11yState(false, false);
     assert(closedMobileNavigation['aria-hidden'] === 'true' && closedMobileNavigation.inert === true && openMobileNavigation.role === 'dialog' && openMobileNavigation['aria-modal'] === 'true' && closedDesktopNavigation['aria-hidden'] === undefined && closedDesktopNavigation.inert === undefined, 'Closed mobile navigation accessibility', 'Closed mobile navigation is inert and hidden from assistive technology while desktop navigation remains accessible.');
 
+    const legacyPasswordResponse = await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: 'STF-01', password: legacyPrototypePassword }) });
     const loginResponse = await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: 'STF-01', password: brokerageTestPassword }) });
     const token = sessionFrom(loginResponse);
     const login = await loginResponse.json();
     const loginCookies = (loginResponse.headers as any).getSetCookie?.() || [loginResponse.headers.get('set-cookie') || ''];
-    assert(loginResponse.status === 200 && !login.token && Boolean(token.cookie) && Boolean(token.csrfToken) && loginCookies.some((value: string) => value.includes('brokerpro_session=') && value.includes('HttpOnly') && value.includes('SameSite=Strict')) && Boolean(db.get('staff').find((member) => member.id === 'STF-01')?.passwordHash), 'HttpOnly session and hashed bootstrap credential', 'Login migrated the environment bootstrap credential to a scrypt hash, returned no bearer token and issued Strict HttpOnly session cookies.');
+    const migratedStaff = db.get('staff');
+    assert(loginResponse.status === 200 && legacyPasswordResponse.status === 401 && !login.token && Boolean(token.cookie) && Boolean(token.csrfToken) && loginCookies.some((value: string) => value.includes('brokerpro_session=') && value.includes('HttpOnly') && value.includes('SameSite=Strict')) && migratedStaff.find((member) => member.id === 'STF-01')?.credentialVersion === 1 && migratedStaff.find((member) => member.id === 'STF-01')?.status === 'Active' && migratedStaff.filter((member) => member.id !== 'STF-01').every((member) => member.status === 'Suspended' && !member.passwordHash), 'HttpOnly session and rotated bootstrap credential', 'STF-01 authenticated with the configured bootstrap password, the former prototype password failed, legacy demo accounts were suspended and the session was issued only through cookie state.');
 
     const rejectedCsrf = await request('/tenant/sla-preferences', { method: 'PUT', headers: { 'x-csrf-token': '' }, body: JSON.stringify({ urgentThresholdHours: 12 }) }, token);
     assert(rejectedCsrf.status === 403, 'CSRF protection for cookie sessions', 'A state-changing cookie-authenticated request without its CSRF proof was rejected.');
@@ -106,8 +119,8 @@ async function runPhaseTwoTests() {
 
     const actionRows = await request('/actions', {}, token).then((response) => response.json());
     const action = actionRows.find((item: any) => item.recordId === claim.id);
-    const reassigned = action ? await request(`/actions/${action.id}/reassign`, { method: 'PATCH', body: JSON.stringify({ owner: 'Sarah van Wyk' }) }, token) : null;
-    assert(Boolean(action) && reassigned?.status === 200 && (await reassigned?.json()).owner === 'Sarah van Wyk', 'Action filtering and confirmed reassignment', 'The FNOL action was returned and reassignment succeeded only after server confirmation.');
+    const reassigned = action ? await request(`/actions/${action.id}/reassign`, { method: 'PATCH', body: JSON.stringify({ owner: 'Johan Meyer' }) }, token) : null;
+    assert(Boolean(action) && reassigned?.status === 200 && (await reassigned?.json()).owner === 'Johan Meyer', 'Action filtering and confirmed reassignment', 'The FNOL action was returned and reassignment succeeded only after server confirmation.');
 
     const uploadFailure = await request('/documents/upload', { method: 'POST', body: JSON.stringify({ name: 'unsupported.exe', linkedRef: quote.id, linkedType: 'quote', bookOfBusinessId: 'BOK-01' }) }, token);
     assert(uploadFailure.status === 400, 'Document upload failure state', 'Unsupported files are rejected and are not added to the document list.');
@@ -223,8 +236,9 @@ async function runPhaseTwoTests() {
     const rejectedEmailBody = await request('/exchange/connector/email-intake', { method: 'POST', body: JSON.stringify({ messageId: 'MSG-PHASE4-003', idempotencyKey: 'EMAIL-IDEMP-003', subject: `Body rejection ${quote.id}`, bodyText: 'This message body must not be stored.' }) }, connectorTestKey);
     assert(matchedEmail.status === 201 && (await matchedEmail.json()).emailIntake.state === 'Matched' && duplicateEmail.status === 200 && (await duplicateEmail.json()).duplicate === true && emailConflict.status === 409 && unmatchedEmail.status === 201 && (await unmatchedEmail.json()).emailIntake.state === 'Unmatched' && rejectedEmailBody.status === 400, 'Email intake reconciliation and deduplication', 'Email metadata matched deterministically, replay was harmless, mutation conflicted, unmatched metadata entered reconciliation and message bodies were rejected.');
 
-    db.set('staff', db.get('staff').map((member) => member.id === 'STF-02' ? { ...member, passwordHash: hashPassword(brokerageTestPassword) } : member));
-    const scopedLoginResponse = await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: 'STF-02', password: brokerageTestPassword }) });
+    const scopedInviteResponse = await request('/staff/invite', { method: 'POST', body: JSON.stringify({ name: 'Scoped Pilot Broker', email: `scoped-${Date.now()}@example.test`, role: 'Senior Commercial Broker', assignedBooks: ['BOK-03'] }) }, token);
+    const scopedInvite = await scopedInviteResponse.json();
+    const scopedLoginResponse = await request('/auth/accept-invite', { method: 'POST', body: JSON.stringify({ email: scopedInvite.email, inviteToken: scopedInvite.inviteToken, password: 'ScopedPilot2026!' }) });
     const scopedToken = sessionFrom(scopedLoginResponse);
     await scopedLoginResponse.json();
     const scopedOverview = await request('/exchange/overview', {}, scopedToken).then((response) => response.json());
@@ -284,6 +298,7 @@ async function runPhaseTwoTests() {
   const passed = results.filter((result) => result.passed).length;
   const failed = results.length - passed;
   console.log(`SUMMARY: ${passed} PASSED, ${failed} FAILED.`);
+  fs.rmSync(testDataDirectory, { recursive: true, force: true });
   if (failed > 0) process.exit(1);
 }
 

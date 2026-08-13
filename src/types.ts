@@ -56,6 +56,7 @@ export interface StaffMember {
   assignedBooks: string[]; // Book IDs
   status: 'Active' | 'Invited' | 'Suspended';
   passwordHash?: string;
+  credentialVersion?: 1;
   inviteTokenHash?: string;
   inviteExpiresAt?: string;
   quotesCount: number;

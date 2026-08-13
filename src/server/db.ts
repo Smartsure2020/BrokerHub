@@ -66,13 +66,23 @@ const DATA_DIR =
 
 const DB_FILE_PATH = path.join(DATA_DIR, 'db.json');
 
-function migrateLegacyCredentials(data: DatabaseSchema): boolean {
+export function migrateLegacyCredentials(data: DatabaseSchema): boolean {
+  const bootstrapPassword = process.env.BROKERPRO_BOOTSTRAP_ADMIN_PASSWORD;
   let changed = false;
   data.staff = data.staff.map((member) => {
     const legacy = member as StaffMember & { password?: string; inviteToken?: string };
     const next = { ...legacy } as StaffMember & { password?: string; inviteToken?: string };
-    if (legacy.password && !legacy.passwordHash) {
-      next.passwordHash = hashPassword(legacy.password);
+    const hasUnversionedCredential = Boolean(legacy.passwordHash) && legacy.credentialVersion !== 1;
+    if (legacy.password || hasUnversionedCredential) {
+      if (legacy.id === 'STF-01' && bootstrapPassword) {
+        next.passwordHash = hashPassword(bootstrapPassword);
+        next.credentialVersion = 1;
+        next.status = 'Active';
+      } else {
+        delete next.passwordHash;
+        delete next.credentialVersion;
+        next.status = 'Suspended';
+      }
       changed = true;
     }
     if (legacy.inviteToken && !legacy.inviteTokenHash) {

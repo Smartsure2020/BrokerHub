@@ -264,7 +264,7 @@ apiRouter.post('/auth/login', (req: AuthenticatedRequest, res: Response) => {
   let passwordMatches = user ? verifyPassword(password, user.passwordHash) : Boolean(platformUser && platformPasswordMatches(password));
   if (user?.id === 'STF-01' && !user.passwordHash && secretMatches(password, process.env.BROKERPRO_BOOTSTRAP_ADMIN_PASSWORD)) {
     const passwordHash = hashPassword(String(password));
-    db.set('staff', staffList.map((member) => member.id === user.id ? { ...member, passwordHash } : member));
+    db.set('staff', staffList.map((member) => member.id === user.id ? { ...member, passwordHash, credentialVersion: 1 as const } : member));
     passwordMatches = true;
   }
   if ((!user && !platformUser) || !passwordMatches) {
@@ -417,7 +417,7 @@ apiRouter.post('/auth/accept-invite', (req: AuthenticatedRequest, res: Response)
   db.transaction((data) => {
     const updatedStaff = data.staff.map((s) =>
       s.id === member.id
-        ? { ...s, status: 'Active' as const, passwordHash: hashPassword(password), inviteTokenHash: undefined, inviteExpiresAt: undefined }
+        ? { ...s, status: 'Active' as const, passwordHash: hashPassword(password), credentialVersion: 1 as const, inviteTokenHash: undefined, inviteExpiresAt: undefined }
         : s
     );
     data.staff = updatedStaff;
