@@ -1,10 +1,12 @@
 import { Router, Response } from 'express';
 import { db } from '../db.js';
-import { AuthenticatedRequest, tenantAndAuthMiddleware, canAccessBook, createSession, destroySession } from '../auth.js';
+import { AuthenticatedRequest, tenantAndAuthMiddleware, canAccessBook, createSession, destroySession, setSessionCookies, clearSessionCookies, sessionTokenFromRequest } from '../auth.js';
 import { NeutralPortAdapter } from '../adapters/neutralPorts.js';
 import { Client, Quote, Claim, DocumentItem, ActionRequiredItem, SubmissionLedgerEntry, StaffMember, DraftItem, PolicyRecord, CommunicationDraft, ActivityEvent, NotificationItem, SLAPreferences, BrokerageWorkspaceRecord, PlatformActivityEntry, ProvisioningReceipt, IntegrationMetadataState, IntegrationException, BookOfBusiness, ExchangeOutboxEvent, ExchangeAcknowledgement, ExchangeStatusEvent, EmailIntakeRecord, ExchangeRecordType, ExchangeOverview, NeutralIntegrationPort } from '../../types.js';
 import { SignedDocToken } from '../types.js';
 import crypto from 'crypto';
+import { hashOpaqueToken, hashPassword, passwordPolicyError, secretMatches, verifyOpaqueToken, verifyPassword } from '../security/credentials.js';
+import { AttemptLimiter } from '../security/rateLimit.js';
 
 export const apiRouter = Router();
 
@@ -22,8 +24,8 @@ apiRouter.use((req: AuthenticatedRequest, res: Response, next) => {
 const activeDocTokens = new Map<string, SignedDocToken>();
 
 // Helper to remove sensitive fields before sending user data
-function sanitizeUser(user: StaffMember): Omit<StaffMember, 'password' | 'inviteToken'> {
-  const { password, inviteToken, ...rest } = user as any;
+function sanitizeUser(user: StaffMember): Omit<StaffMember, 'passwordHash' | 'inviteTokenHash'> {
+  const { passwordHash, inviteTokenHash, inviteExpiresAt, ...rest } = user;
   return rest;
 }
 
@@ -33,8 +35,19 @@ function sanitizePlatformUser(user: any) {
 }
 
 function platformPasswordMatches(password: unknown): boolean {
-  const configuredPassword = process.env.BROKERPRO_PLATFORM_PASSWORD;
-  return Boolean(configuredPassword && typeof password === 'string' && password === configuredPassword);
+  return secretMatches(password, process.env.BROKERPRO_PLATFORM_PASSWORD);
+}
+
+const loginLimiter = new AttemptLimiter(5, 15 * 60 * 1000);
+const inviteLimiter = new AttemptLimiter(5, 15 * 60 * 1000);
+
+function authAttemptKey(req: AuthenticatedRequest, target: string): string {
+  return `${req.ip || req.socket.remoteAddress || 'unknown'}:${target.trim().toLowerCase()}`;
+}
+
+export function resetAuthLimitersForTest(): void {
+  loginLimiter.resetForTest();
+  inviteLimiter.resetForTest();
 }
 
 function requirePlatform(req: AuthenticatedRequest, res: Response): boolean {
@@ -95,6 +108,18 @@ function addNotification(req: AuthenticatedRequest, notification: Omit<Notificat
     data.notifications = [fullNotification, ...(data.notifications || [])];
   });
   return fullNotification;
+}
+
+function resolveLinkedRecord(linkedRef: string): { bookOfBusinessId?: string; clientName?: string } | undefined {
+  const client = db.get('clients').find((item) => item.id === linkedRef);
+  if (client) return { bookOfBusinessId: client.bookOfBusinessId, clientName: client.name };
+  const quote = db.get('quotes').find((item) => item.id === linkedRef);
+  if (quote) return { bookOfBusinessId: quote.bookOfBusinessId, clientName: quote.clientName };
+  const claim = db.get('claims').find((item) => item.id === linkedRef);
+  if (claim) return { bookOfBusinessId: claim.bookOfBusinessId, clientName: claim.clientName };
+  const policy = db.get('policies').find((item) => item.id === linkedRef);
+  if (policy) return { bookOfBusinessId: policy.bookOfBusinessId, clientName: policy.clientName };
+  return undefined;
 }
 
 const exchangePortByRecordType: Record<ExchangeRecordType, ExchangeOutboxEvent['portId']> = {
@@ -216,11 +241,19 @@ function updateRecordDelivery(event: ExchangeOutboxEvent, deliveryState: Submiss
 
 // 0. AUTHENTICATION & SESSION ENDPOINTS
 apiRouter.post('/auth/login', (req: AuthenticatedRequest, res: Response) => {
-  const { email, userId, password } = req.body;
-  const target = email || userId;
+  const { email, userId, password } = req.body || {};
+  const target = String(email || userId || '').trim();
 
   if (!target) {
     res.status(400).json({ error: 'Bad Request', message: 'Email or userId is required for login.' });
+    return;
+  }
+
+  const limiterKey = authAttemptKey(req, target);
+  const limiterState = loginLimiter.check(limiterKey);
+  if (!limiterState.allowed) {
+    res.setHeader('Retry-After', String(limiterState.retryAfterSeconds));
+    res.status(429).json({ error: 'Too Many Attempts', message: 'Too many sign-in attempts. Wait before trying again.', status: 429 });
     return;
   }
 
@@ -228,8 +261,14 @@ apiRouter.post('/auth/login', (req: AuthenticatedRequest, res: Response) => {
   const user = staffList.find((s) => s.id === target || s.email.toLowerCase() === target.toLowerCase());
   const platformUser = db.get('platformUsers').find((s) => s.id === target || s.email.toLowerCase() === target.toLowerCase());
 
-  const passwordMatches = user ? Boolean(user.password && password && password === user.password) : Boolean(platformUser && platformPasswordMatches(password));
+  let passwordMatches = user ? verifyPassword(password, user.passwordHash) : Boolean(platformUser && platformPasswordMatches(password));
+  if (user?.id === 'STF-01' && !user.passwordHash && secretMatches(password, process.env.BROKERPRO_BOOTSTRAP_ADMIN_PASSWORD)) {
+    const passwordHash = hashPassword(String(password));
+    db.set('staff', staffList.map((member) => member.id === user.id ? { ...member, passwordHash } : member));
+    passwordMatches = true;
+  }
   if ((!user && !platformUser) || !passwordMatches) {
+    loginLimiter.recordFailure(limiterKey);
     db.logAudit({
       tenantId: 'hrs-insurance',
       actorId: user?.id || platformUser?.id || 'anonymous',
@@ -247,6 +286,8 @@ apiRouter.post('/auth/login', (req: AuthenticatedRequest, res: Response) => {
     return;
   }
 
+  loginLimiter.clear(limiterKey);
+
   if ((user || platformUser)!.status === 'Suspended') {
     res.status(403).json({ error: 'Account Suspended', message: `Account '${(user || platformUser)!.name}' is suspended.` });
     return;
@@ -259,6 +300,7 @@ apiRouter.post('/auth/login', (req: AuthenticatedRequest, res: Response) => {
 
   try {
     const session = createSession((user || platformUser)!.id);
+    setSessionCookies(res, session);
     const principal = user || platformUser!;
     db.logAudit({
       tenantId: session.tenantId,
@@ -274,7 +316,6 @@ apiRouter.post('/auth/login', (req: AuthenticatedRequest, res: Response) => {
     });
 
     res.json({
-      token: session.token,
       user: session.user ? sanitizeUser(session.user) : undefined,
       platformUser: session.platformUser ? sanitizePlatformUser(session.platformUser) : undefined,
       principalType: session.platformUser ? 'platform' : 'brokerage',
@@ -299,12 +340,12 @@ apiRouter.get('/auth/me', (req: AuthenticatedRequest, res: Response) => {
 });
 
 apiRouter.post('/auth/logout', (req: AuthenticatedRequest, res: Response) => {
-  const authHeader = req.headers['authorization'];
-  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : (req.headers['x-auth-token'] as string);
+  const token = sessionTokenFromRequest(req);
 
   if (token) {
     destroySession(token);
   }
+  clearSessionCookies(res);
 
   const actor = req.user || req.platformUser!;
   db.logAudit({
@@ -324,22 +365,33 @@ apiRouter.post('/auth/logout', (req: AuthenticatedRequest, res: Response) => {
 });
 
 apiRouter.post('/auth/accept-invite', (req: AuthenticatedRequest, res: Response) => {
-  const { email, inviteToken, password } = req.body;
+  const { email, inviteToken, password } = req.body || {};
 
   if (!email || !inviteToken || !password) {
     res.status(400).json({ error: 'Bad Request', message: 'Email, invitation token, and password are required to accept an invitation.' });
     return;
   }
 
-  if (password.length < 8) {
-    res.status(400).json({ error: 'Weak Password', message: 'Password must be at least 8 characters long.' });
+  const limiterKey = authAttemptKey(req, String(email));
+  const limiterState = inviteLimiter.check(limiterKey);
+  if (!limiterState.allowed) {
+    res.setHeader('Retry-After', String(limiterState.retryAfterSeconds));
+    res.status(429).json({ error: 'Too Many Attempts', message: 'Too many invitation attempts. Wait before trying again.', status: 429 });
     return;
   }
 
+  const policyError = passwordPolicyError(password);
+  if (policyError) {
+    res.status(400).json({ error: 'Weak Password', message: policyError });
+    return;
+  }
+
+  const normalizedEmail = String(email).trim().toLowerCase();
   const staffList = db.get('staff');
-  const member = staffList.find((s) => s.email.toLowerCase() === email?.toLowerCase());
+  const member = staffList.find((s) => s.email.toLowerCase() === normalizedEmail);
 
   if (!member) {
+    inviteLimiter.recordFailure(limiterKey);
     res.status(404).json({ error: 'Not Found', message: `No invitation record found for email '${email}'.` });
     return;
   }
@@ -354,15 +406,18 @@ apiRouter.post('/auth/accept-invite', (req: AuthenticatedRequest, res: Response)
   }
 
   // Strict token check
-  if (!member.inviteToken || inviteToken !== member.inviteToken) {
+  if (!member.inviteTokenHash || !verifyOpaqueToken(inviteToken, member.inviteTokenHash) || !member.inviteExpiresAt || Date.parse(member.inviteExpiresAt) <= Date.now()) {
+    inviteLimiter.recordFailure(limiterKey);
     res.status(400).json({ error: 'Invalid Token', message: 'Invalid or expired invitation token.' });
     return;
   }
 
+  inviteLimiter.clear(limiterKey);
+
   db.transaction((data) => {
     const updatedStaff = data.staff.map((s) =>
       s.id === member.id
-        ? { ...s, status: 'Active' as const, password, inviteToken: undefined }
+        ? { ...s, status: 'Active' as const, passwordHash: hashPassword(password), inviteTokenHash: undefined, inviteExpiresAt: undefined }
         : s
     );
     data.staff = updatedStaff;
@@ -370,6 +425,7 @@ apiRouter.post('/auth/accept-invite', (req: AuthenticatedRequest, res: Response)
 
   const updatedMember = db.get('staff').find((s) => s.id === member.id)!;
   const session = createSession(updatedMember.id);
+  setSessionCookies(res, session);
 
   db.logAudit({
     tenantId: 'hrs-insurance',
@@ -385,7 +441,6 @@ apiRouter.post('/auth/accept-invite', (req: AuthenticatedRequest, res: Response)
   });
 
   res.json({
-    token: session.token,
     user: sanitizeUser(updatedMember),
     expiresAt: new Date(session.expiresAt).toISOString(),
   });
@@ -900,7 +955,7 @@ apiRouter.post('/exchange/connector/acknowledgements', (req: AuthenticatedReques
   });
   updateRecordDelivery(event, 'Acknowledged', 'Processing acknowledgement received');
   addExternalActivity({ eventType: 'Processing acknowledgement received', description: `Acknowledgement ${acknowledgement.id} was recorded for ${event.recordId}.`, linkedRef: event.recordId, correlationRef: event.correlationId, bookOfBusinessId: event.bookOfBusinessId });
-  addExternalNotification({ title: 'Processing acknowledgement received', description: `${event.recordId} has acknowledgement reference ${externalReference}.`, type: 'success', linkedRef: event.recordId, linkedType: event.recordType });
+  addExternalNotification({ title: 'Processing acknowledgement received', description: `${event.recordId} has acknowledgement reference ${externalReference}.`, type: 'success', linkedRef: event.recordId, linkedType: event.recordType, bookOfBusinessId: event.bookOfBusinessId });
   db.logAudit({ tenantId: event.tenantId, actorId: 'neutral-connector', actorName: 'Neutral connector', actorRole: 'Connector', action: 'EXCHANGE_ACKNOWLEDGEMENT_RECORDED', targetEntity: 'ExchangeOutboxEvent', entityRef: event.id, correlationId: event.correlationId, details: `Recorded processing acknowledgement '${externalReference}'.`, status: 'SUCCESS' });
   res.status(201).json({ duplicate: false, acknowledgement });
 });
@@ -961,7 +1016,7 @@ apiRouter.post('/exchange/connector/status-events', (req: AuthenticatedRequest, 
   });
   if (disposition === 'Applied') {
     addExternalActivity({ eventType: 'Status update received', description: `${recordId} changed to '${status}'.`, linkedRef: recordId, correlationRef: outbox.correlationId, bookOfBusinessId: outbox.bookOfBusinessId });
-    addExternalNotification({ title: 'Status update received', description: `${recordId} is now ${status}.`, type: 'info', linkedRef: recordId, linkedType: recordType });
+    addExternalNotification({ title: 'Status update received', description: `${recordId} is now ${status}.`, type: 'info', linkedRef: recordId, linkedType: recordType, bookOfBusinessId: outbox.bookOfBusinessId });
   }
   db.logAudit({ tenantId: outbox.tenantId, actorId: 'neutral-status-feed', actorName: 'Neutral status feed', actorRole: 'Connector', action: disposition === 'Applied' ? 'STATUS_EVENT_APPLIED' : 'STALE_STATUS_EVENT_RECORDED', targetEntity: recordType === 'quote' ? 'Quote' : 'Claim', entityRef: recordId, correlationId: outbox.correlationId, details: `Status event sequence ${sequence} was ${disposition.toLowerCase()}.`, status: disposition === 'Applied' ? 'SUCCESS' : 'DENIED' });
   res.status(disposition === 'Applied' ? 201 : 202).json({ duplicate: false, event: statusEvent });
@@ -1023,7 +1078,7 @@ apiRouter.post('/exchange/connector/email-intake', (req: AuthenticatedRequest, r
   });
   if (linked && linkedRecordType) {
     addExternalActivity({ eventType: 'Email intake matched', description: `Email metadata '${subject}' was matched to ${linked.id}.`, linkedRef: linked.id, correlationRef: correlationId, bookOfBusinessId: linked.bookOfBusinessId });
-    addExternalNotification({ title: 'Email intake matched', description: `New email metadata was matched to ${linked.id}.`, type: 'info', linkedRef: linked.id, linkedType: linkedRecordType });
+    addExternalNotification({ title: 'Email intake matched', description: `New email metadata was matched to ${linked.id}.`, type: 'info', linkedRef: linked.id, linkedType: linkedRecordType, bookOfBusinessId: linked.bookOfBusinessId });
   }
   db.logAudit({ tenantId: 'hrs-insurance', actorId: 'neutral-email-intake', actorName: 'Neutral email intake', actorRole: 'Connector', action: linked ? 'EMAIL_INTAKE_MATCHED' : 'EMAIL_INTAKE_UNMATCHED', targetEntity: 'EmailIntakeRecord', entityRef: emailIntake.id, correlationId, details: linked ? `Matched message metadata to ${linked.id}.` : 'Recorded unmatched message metadata for reconciliation.', status: linked ? 'SUCCESS' : 'DENIED' });
   res.status(201).json({ duplicate: false, emailIntake });
@@ -1052,24 +1107,36 @@ apiRouter.post('/staff/invite', (req: AuthenticatedRequest, res: Response) => {
     return;
   }
 
-  const { name, email, role, assignedBooks } = req.body;
+  const name = String(req.body?.name || '').trim();
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const role = req.body?.role as StaffMember['role'];
+  const assignedBooks = Array.isArray(req.body?.assignedBooks) ? req.body.assignedBooks.map(String) : [];
   const staffList = db.get('staff');
 
-  if (email && staffList.some((s) => s.email.toLowerCase() === email.toLowerCase())) {
+  const permittedRoles = new Set<StaffMember['role']>(['Senior Commercial Broker', 'Claims Liaison', 'Brokerage Administrator (HRS)', 'Brokerage Operations Manager', 'Auditor / Read-Only']);
+  const knownBookIds = new Set(db.get('books').map((book) => book.id));
+  if (!name || name.length > 120 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !permittedRoles.has(role) || assignedBooks.length === 0 || assignedBooks.some((bookId) => !knownBookIds.has(bookId))) {
+    res.status(400).json({ error: 'Invalid Invitation', message: 'Name, valid email, permitted role and at least one confirmed book are required.' });
+    return;
+  }
+
+  if (staffList.some((s) => s.email.toLowerCase() === email)) {
     res.status(400).json({ error: 'Duplicate Email', message: `Staff account with email '${email}' already exists.` });
     return;
   }
 
   const inviteToken = `INV-TOK-${crypto.randomBytes(16).toString('hex')}`;
+  const inviteExpiresAt = new Date(Date.now() + 72 * 3600 * 1000).toISOString();
 
   const newStaff: StaffMember = {
     id: `STF-0${staffList.length + 1}`,
-    name: name || 'New Team Member',
-    email: email || `user${staffList.length + 1}@hrsinsurance.co.za`,
-    role: role || 'Senior Commercial Broker',
-    assignedBooks: assignedBooks || ['BOK-01'],
+    name,
+    email,
+    role,
+    assignedBooks,
     status: 'Invited',
-    inviteToken,
+    inviteTokenHash: hashOpaqueToken(inviteToken),
+    inviteExpiresAt,
     quotesCount: 0,
     quotesCapacityPct: 0,
     claimsCount: 0,
@@ -1088,11 +1155,11 @@ apiRouter.post('/staff/invite', (req: AuthenticatedRequest, res: Response) => {
     targetEntity: 'StaffMember',
     entityRef: newStaff.id,
     correlationId: `COR-${Date.now()}`,
-    details: `Invited new staff member '${newStaff.name}' (${newStaff.email}) as ${newStaff.role}. Status: Invited. Token: ${inviteToken}`,
+    details: `Invited new staff member '${newStaff.name}' (${newStaff.email}) as ${newStaff.role}. Status: Invited. Invitation secret was revealed once and expires at ${inviteExpiresAt}.`,
     status: 'SUCCESS',
   });
 
-  res.status(201).json({ ...sanitizeUser(newStaff), inviteToken });
+  res.status(201).json({ ...sanitizeUser(newStaff), inviteToken, inviteExpiresAt });
 });
 
 apiRouter.patch('/staff/:id/status', (req: AuthenticatedRequest, res: Response) => {
@@ -1102,9 +1169,27 @@ apiRouter.patch('/staff/:id/status', (req: AuthenticatedRequest, res: Response) 
   }
 
   const { id } = req.params;
-  const { status } = req.body; // 'Active' | 'Invited' | 'Suspended'
+  const status = req.body?.status as StaffMember['status'];
+
+  if (status !== 'Active' && status !== 'Suspended') {
+    res.status(400).json({ error: 'Invalid Status', message: 'Membership controls can activate credentialed accounts or suspend access. Invitations are created through the invitation workflow.' });
+    return;
+  }
 
   const staffList = db.get('staff');
+  const existingMember = staffList.find((member) => member.id === id);
+  if (!existingMember) {
+    res.status(404).json({ error: 'Not Found', message: `Staff member ${id} not found.` });
+    return;
+  }
+  if (existingMember.id === req.user!.id && status === 'Suspended') {
+    res.status(409).json({ error: 'Self Suspension Denied', message: 'Administrators cannot suspend their own active session.' });
+    return;
+  }
+  if (status === 'Active' && !existingMember.passwordHash) {
+    res.status(409).json({ error: 'Credential Required', message: 'The account must accept a valid invitation and establish a credential before activation.' });
+    return;
+  }
   let updatedMember: StaffMember | null = null;
 
   const nextStaff = staffList.map((s) => {
@@ -1114,11 +1199,6 @@ apiRouter.patch('/staff/:id/status', (req: AuthenticatedRequest, res: Response) 
     }
     return s;
   });
-
-  if (!updatedMember) {
-    res.status(404).json({ error: 'Not Found', message: `Staff member ${id} not found.` });
-    return;
-  }
 
   db.set('staff', nextStaff);
 
@@ -1405,7 +1485,7 @@ apiRouter.post('/quotes', (req: AuthenticatedRequest, res: Response) => {
   });
 
   addActivity(req, { eventType: 'Quote recorded', description: `Quote ${quoteId} was recorded in BrokerPro.`, linkedRef: quoteId, correlationRef: correlationId, bookOfBusinessId: targetBookId });
-  addNotification(req, { title: 'Quote recorded', description: `${quoteId} is recorded in BrokerPro.`, type: 'info', linkedRef: quoteId, linkedType: 'quote' });
+  addNotification(req, { title: 'Quote recorded', description: `${quoteId} is recorded in BrokerPro.`, type: 'info', linkedRef: quoteId, linkedType: 'quote', bookOfBusinessId: targetBookId });
 
   db.logAudit({
     tenantId: req.tenantId!,
@@ -1599,7 +1679,7 @@ apiRouter.post('/claims', (req: AuthenticatedRequest, res: Response) => {
   });
 
   addActivity(req, { eventType: 'FNOL recorded', description: `FNOL ${claimId} was recorded in BrokerPro.`, linkedRef: claimId, correlationRef: correlationId, bookOfBusinessId: targetBookId });
-  addNotification(req, { title: 'FNOL recorded', description: `${claimId} is recorded in BrokerPro.`, type: 'info', linkedRef: claimId, linkedType: 'claim' });
+  addNotification(req, { title: 'FNOL recorded', description: `${claimId} is recorded in BrokerPro.`, type: 'info', linkedRef: claimId, linkedType: 'claim', bookOfBusinessId: targetBookId });
 
   db.logAudit({
     tenantId: req.tenantId!,
@@ -1731,7 +1811,7 @@ apiRouter.post('/documents/upload', (req: AuthenticatedRequest, res: Response) =
   });
 
   addActivity(req, { eventType: 'Document upload completed', description: `Document ${newDoc.name} was added to ${newDoc.linkedRef}.`, linkedRef: newDoc.linkedRef, bookOfBusinessId: targetBookId });
-  addNotification(req, { title: 'Document upload completed', description: `${newDoc.name} is available in BrokerPro.`, type: 'success', linkedRef: newDoc.linkedRef, linkedType: newDoc.linkedType });
+  addNotification(req, { title: 'Document upload completed', description: `${newDoc.name} is available in BrokerPro.`, type: 'success', linkedRef: newDoc.linkedRef, linkedType: newDoc.linkedType, bookOfBusinessId: newDoc.bookOfBusinessId });
 
   db.logAudit({
     tenantId: req.tenantId!,
@@ -2036,7 +2116,10 @@ apiRouter.get('/activity', (req: AuthenticatedRequest, res: Response) => {
 });
 
 apiRouter.get('/notifications', (req: AuthenticatedRequest, res: Response) => {
-  res.json(db.get('notifications') || []);
+  const notifications = (db.get('notifications') || []).filter((item) =>
+    item.bookOfBusinessId ? canAccessBook(req.user!, req.isBrokerageAdmin!, item.bookOfBusinessId) : Boolean(req.isBrokerageAdmin)
+  );
+  res.json(notifications);
 });
 
 apiRouter.patch('/notifications/:id/read', (req: AuthenticatedRequest, res: Response) => {
@@ -2045,13 +2128,21 @@ apiRouter.patch('/notifications/:id/read', (req: AuthenticatedRequest, res: Resp
     res.status(404).json({ error: 'Not Found', message: `Notification ${req.params.id} not found.` });
     return;
   }
+  if (!found.bookOfBusinessId || !canAccessBook(req.user!, req.isBrokerageAdmin!, found.bookOfBusinessId)) {
+    res.status(403).json({ error: 'Book Permission Denied', message: 'Cannot update a notification outside your assigned books.' });
+    return;
+  }
   const updated = { ...found, unread: false };
   db.set('notifications', db.get('notifications').map((item) => item.id === found.id ? updated : item));
   res.json(updated);
 });
 
 apiRouter.patch('/notifications/read-all', (req: AuthenticatedRequest, res: Response) => {
-  db.set('notifications', (db.get('notifications') || []).map((item) => ({ ...item, unread: false })));
+  db.set('notifications', (db.get('notifications') || []).map((item) =>
+    item.bookOfBusinessId && canAccessBook(req.user!, req.isBrokerageAdmin!, item.bookOfBusinessId)
+      ? { ...item, unread: false }
+      : item
+  ));
   res.json({ success: true });
 });
 
@@ -2066,11 +2157,16 @@ apiRouter.post('/communications', (req: AuthenticatedRequest, res: Response) => 
     res.status(400).json({ error: 'Bad Request', message: 'Linked record, channel and body are required.' });
     return;
   }
+  const linkedRecord = resolveLinkedRecord(String(body.linkedRef));
+  if (!linkedRecord?.bookOfBusinessId) {
+    res.status(400).json({ error: 'Linked Record Required', message: 'The communication must reference a server-confirmed record with a book of business.' });
+    return;
+  }
   const now = new Date().toISOString();
   const draft: CommunicationDraft = {
     id: `COM-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
     linkedRef: body.linkedRef,
-    clientName: body.clientName || '',
+    clientName: linkedRecord.clientName || '',
     channel: body.channel,
     recipientDisplay: body.recipientDisplay || '',
     subject: body.subject || '',
@@ -2079,7 +2175,7 @@ apiRouter.post('/communications', (req: AuthenticatedRequest, res: Response) => 
     status: body.channel === 'Email draft' ? 'Ready to copy' : 'Draft',
     createdAt: now,
     updatedAt: now,
-    bookOfBusinessId: body.bookOfBusinessId,
+    bookOfBusinessId: linkedRecord.bookOfBusinessId,
   };
   if (draft.bookOfBusinessId && !canAccessBook(req.user!, req.isBrokerageAdmin!, draft.bookOfBusinessId)) {
     res.status(403).json({ error: 'Book Permission Denied', message: 'Cannot create a communication draft for an unassigned book.' });
@@ -2098,7 +2194,18 @@ apiRouter.patch('/communications/:id', (req: AuthenticatedRequest, res: Response
     res.status(404).json({ error: 'Not Found', message: `Communication draft ${req.params.id} not found.` });
     return;
   }
-  const updated: CommunicationDraft = { ...existing, ...req.body, updatedAt: new Date().toISOString() };
+  if (!existing.bookOfBusinessId || !canAccessBook(req.user!, req.isBrokerageAdmin!, existing.bookOfBusinessId)) {
+    res.status(403).json({ error: 'Book Permission Denied', message: 'Cannot update a communication draft outside your assigned books.' });
+    return;
+  }
+  const updated: CommunicationDraft = {
+    ...existing,
+    recipientDisplay: req.body.recipientDisplay ?? existing.recipientDisplay,
+    subject: req.body.subject ?? existing.subject,
+    body: req.body.body ?? existing.body,
+    status: req.body.status ?? existing.status,
+    updatedAt: new Date().toISOString(),
+  };
   db.set('communications', db.get('communications').map((item) => item.id === existing.id ? updated : item));
   res.json(updated);
 });

@@ -55,8 +55,9 @@ export interface StaffMember {
   avatarUrl?: string;
   assignedBooks: string[]; // Book IDs
   status: 'Active' | 'Invited' | 'Suspended';
-  password?: string;
-  inviteToken?: string;
+  passwordHash?: string;
+  inviteTokenHash?: string;
+  inviteExpiresAt?: string;
   quotesCount: number;
   quotesCapacityPct: number;
   claimsCount: number;
@@ -420,6 +421,7 @@ export interface NotificationItem {
   unread: boolean;
   linkedRef?: string;
   linkedType?: 'quote' | 'claim' | 'policy' | 'client' | 'document' | 'action';
+  bookOfBusinessId?: string;
 }
 
 export interface TeamMemberWorkload {
