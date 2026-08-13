@@ -2,7 +2,7 @@ import { Router, Response } from 'express';
 import { db } from '../db.js';
 import { AuthenticatedRequest, tenantAndAuthMiddleware, canAccessBook, createSession, destroySession } from '../auth.js';
 import { NeutralPortAdapter } from '../adapters/neutralPorts.js';
-import { Client, Quote, Claim, DocumentItem, ActionRequiredItem, SubmissionLedgerEntry, StaffMember, DraftItem, PolicyRecord, CommunicationDraft, ActivityEvent, NotificationItem, SLAPreferences, BrokerageWorkspaceRecord, PlatformActivityEntry, ProvisioningReceipt, IntegrationMetadataState, IntegrationException, BookOfBusiness } from '../../types.js';
+import { Client, Quote, Claim, DocumentItem, ActionRequiredItem, SubmissionLedgerEntry, StaffMember, DraftItem, PolicyRecord, CommunicationDraft, ActivityEvent, NotificationItem, SLAPreferences, BrokerageWorkspaceRecord, PlatformActivityEntry, ProvisioningReceipt, IntegrationMetadataState, IntegrationException, BookOfBusiness, ExchangeOutboxEvent, ExchangeAcknowledgement, ExchangeStatusEvent, EmailIntakeRecord, ExchangeRecordType, ExchangeOverview, NeutralIntegrationPort } from '../../types.js';
 import { SignedDocToken } from '../types.js';
 import crypto from 'crypto';
 
@@ -95,6 +95,123 @@ function addNotification(req: AuthenticatedRequest, notification: Omit<Notificat
     data.notifications = [fullNotification, ...(data.notifications || [])];
   });
   return fullNotification;
+}
+
+const exchangePortByRecordType: Record<ExchangeRecordType, ExchangeOutboxEvent['portId']> = {
+  quote: 'PORT-01',
+  claim: 'PORT-02',
+};
+const phaseFourPortIds = new Set(['PORT-01', 'PORT-02', 'PORT-04', 'PORT-06']);
+
+function stablePayloadHash(payload: unknown): string {
+  return crypto.createHash('sha256').update(JSON.stringify(payload || {})).digest('hex');
+}
+
+function isPortEnabled(portId: string): boolean {
+  return Boolean(process.env.BROKERPRO_CONNECTOR_KEY) && db.get('ports').some((port) => port.id === portId && port.connectionState === 'Enabled');
+}
+
+function evaluatedPort(port: NeutralIntegrationPort) {
+  return {
+    id: port.id,
+    name: port.name,
+    ...NeutralPortAdapter.getPortStatus(port.name, isPortEnabled(port.id)),
+    owner: port.owner,
+    environment: port.environment || 'Not selected',
+    metadataState: port.metadataState || 'Unconfigured',
+    lastCheckedAt: port.lastCheckedAt || '',
+    supportContact: port.supportContact || '',
+    connectionState: isPortEnabled(port.id) ? 'Enabled' as const : 'Disabled' as const,
+  };
+}
+
+function requireConnector(req: AuthenticatedRequest, res: Response, portIds: string[]): boolean {
+  const configuredKey = process.env.BROKERPRO_CONNECTOR_KEY;
+  if (!configuredKey || !portIds.some(isPortEnabled)) {
+    res.status(503).json({ error: 'Integration Not Configured', message: 'The requested neutral connector endpoint is disabled.', status: 503 });
+    return false;
+  }
+  const authHeader = req.headers.authorization;
+  const suppliedKey = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : '';
+  const supplied = Buffer.from(suppliedKey);
+  const expected = Buffer.from(configuredKey);
+  if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
+    res.status(401).json({ error: 'Connector Authentication Required', message: 'A valid neutral connector credential is required.', status: 401 });
+    return false;
+  }
+  return true;
+}
+
+function canAccessExchangeBook(req: AuthenticatedRequest, bookOfBusinessId?: string): boolean {
+  return Boolean(req.user && canAccessBook(req.user, Boolean(req.isBrokerageAdmin), bookOfBusinessId));
+}
+
+function addExternalActivity(event: Omit<ActivityEvent, 'id' | 'timestamp' | 'actorDisplayName' | 'source'>) {
+  const fullEvent: ActivityEvent = {
+    id: `EVT-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    timestamp: new Date().toISOString(),
+    actorDisplayName: 'Neutral status feed',
+    source: 'External integration',
+    ...event,
+  };
+  db.update((data) => { data.activityEvents = [fullEvent, ...data.activityEvents]; });
+  return fullEvent;
+}
+
+function addExternalNotification(notification: Omit<NotificationItem, 'id' | 'time' | 'unread'>) {
+  const fullNotification: NotificationItem = {
+    id: `NOTIF-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+    time: new Date().toISOString(),
+    unread: true,
+    ...notification,
+  };
+  db.update((data) => { data.notifications = [fullNotification, ...data.notifications]; });
+  return fullNotification;
+}
+
+function createOutboxEvent(recordType: ExchangeRecordType, record: Quote | Claim, ledger: SubmissionLedgerEntry, payloadHash: string, nowIso: string): ExchangeOutboxEvent {
+  const enabled = isPortEnabled(exchangePortByRecordType[recordType]);
+  return {
+    id: `OUT-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+    tenantId: ledger.tenantId,
+    portId: exchangePortByRecordType[recordType],
+    recordType,
+    recordId: record.id,
+    submissionId: ledger.submissionId,
+    bookOfBusinessId: record.bookOfBusinessId!,
+    correlationId: ledger.correlationId,
+    idempotencyKey: ledger.idempotencyKey,
+    payloadHash,
+    schemaVersion: '1.0',
+    payload: {
+      recordId: record.id,
+      submissionId: ledger.submissionId,
+      recordType,
+      clientName: record.clientName,
+      category: recordType === 'quote' ? (record as Quote).productLine : (record as Claim).incidentType,
+      bookOfBusinessId: record.bookOfBusinessId!,
+      documentRefs: db.get('documents').filter((document) => document.linkedRef === record.id).map((document) => document.id),
+    },
+    state: enabled ? 'Queued' : 'Blocked',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    attemptCount: 0,
+    lastError: enabled ? undefined : 'Integration Not Configured',
+  };
+}
+
+function updateRecordDelivery(event: ExchangeOutboxEvent, deliveryState: SubmissionLedgerEntry['deliveryState'], brokerStatus: string) {
+  db.transaction((data) => {
+    if (event.recordType === 'quote') {
+      data.quotes = data.quotes.map((record) => record.id === event.recordId && record.submissionLedgerRef
+        ? { ...record, submissionLedgerRef: { ...record.submissionLedgerRef, deliveryState, brokerStatus, submissionState: deliveryState === 'Acknowledged' ? 'Acknowledged' : record.submissionLedgerRef.submissionState }, lastActivity: new Date().toISOString() }
+        : record);
+    } else {
+      data.claims = data.claims.map((record) => record.id === event.recordId && record.submissionLedgerRef
+        ? { ...record, submissionLedgerRef: { ...record.submissionLedgerRef, deliveryState, brokerStatus, submissionState: deliveryState === 'Acknowledged' ? 'Acknowledged' : record.submissionLedgerRef.submissionState } }
+        : record);
+    }
+  });
 }
 
 // 0. AUTHENTICATION & SESSION ENDPOINTS
@@ -554,7 +671,7 @@ apiRouter.put('/tenant/branding', (req: AuthenticatedRequest, res: Response) => 
 // 2. NEUTRAL INTEGRATION PORTS
 apiRouter.get('/tenant/ports', (req: AuthenticatedRequest, res: Response) => {
   const portsList = db.get('ports');
-  const evaluatedPorts = portsList.map((p) => ({ id: p.id, name: p.name, ...NeutralPortAdapter.getPortStatus(p.name), owner: p.owner, environment: p.environment || 'Not selected', metadataState: p.metadataState || 'Unconfigured', lastCheckedAt: p.lastCheckedAt || '', supportContact: p.supportContact || '' }));
+  const evaluatedPorts = portsList.map(evaluatedPort);
   res.json(evaluatedPorts);
 });
 
@@ -571,8 +688,40 @@ apiRouter.patch('/tenant/ports/:id/metadata', (req: AuthenticatedRequest, res: R
   const metadataState = ['Unconfigured', 'Standby', 'Exception'].includes(req.body?.metadataState) ? req.body.metadataState as IntegrationMetadataState : existing.metadataState || 'Unconfigured';
   const updated = { ...existing, owner: String(req.body?.owner || ''), environment: ['Not selected', 'Sandbox', 'Pilot', 'Production'].includes(req.body?.environment) ? req.body.environment : 'Not selected', metadataState, lastCheckedAt: new Date().toISOString(), supportContact: String(req.body?.supportContact || '') };
   db.set('ports', db.get('ports').map((port) => port.id === existing.id ? updated : port));
-  db.logAudit({ tenantId: req.tenantId!, actorId: req.user!.id, actorName: req.user!.name, actorRole: req.user!.role, action: 'INTEGRATION_METADATA_UPDATED', targetEntity: 'NeutralIntegrationPort', entityRef: existing.id, correlationId: `COR-PORT-${Date.now()}`, details: `Updated configuration metadata for '${existing.name}'. Port remains Integration Not Configured until a later connector phase.`, status: 'SUCCESS' });
-  res.json({ id: updated.id, name: updated.name, ...NeutralPortAdapter.getPortStatus(updated.name), owner: updated.owner, environment: updated.environment, metadataState: updated.metadataState, lastCheckedAt: updated.lastCheckedAt, supportContact: updated.supportContact });
+  db.logAudit({ tenantId: req.tenantId!, actorId: req.user!.id, actorName: req.user!.name, actorRole: req.user!.role, action: 'INTEGRATION_METADATA_UPDATED', targetEntity: 'NeutralIntegrationPort', entityRef: existing.id, correlationId: `COR-PORT-${Date.now()}`, details: `Updated configuration metadata for '${existing.name}'. Connection state remains ${updated.connectionState || 'Disabled'}.`, status: 'SUCCESS' });
+  res.json(evaluatedPort(updated));
+});
+
+apiRouter.patch('/tenant/ports/:id/connection', (req: AuthenticatedRequest, res: Response) => {
+  if (!req.isBrokerageAdmin) {
+    res.status(403).json({ error: 'Permission Denied', message: 'Only Brokerage Administrators can change connector connection state.' });
+    return;
+  }
+  const existing = db.get('ports').find((port) => port.id === req.params.id);
+  if (!existing || !phaseFourPortIds.has(existing.id)) {
+    res.status(400).json({ error: 'Unsupported Connector', message: 'This port is not available in the Phase 4 neutral exchange.' });
+    return;
+  }
+  const enabled = req.body?.enabled === true;
+  if (enabled) {
+    if (!process.env.BROKERPRO_CONNECTOR_KEY) {
+      res.status(503).json({ error: 'Connector Credential Missing', message: 'BROKERPRO_CONNECTOR_KEY must be configured before this neutral endpoint can be enabled.' });
+      return;
+    }
+    if (!existing.owner || !existing.supportContact || !existing.environment || existing.environment === 'Not selected' || existing.metadataState !== 'Standby') {
+      res.status(409).json({ error: 'Connector Metadata Incomplete', message: 'Owner, support contact, environment and Standby metadata state are required before enabling this endpoint.' });
+      return;
+    }
+  }
+  const updated: NeutralIntegrationPort = {
+    ...existing,
+    connectionState: enabled ? 'Enabled' : 'Disabled',
+    status: enabled ? 'Configured' : 'Integration Not Configured',
+    lastCheckedAt: new Date().toISOString(),
+  };
+  db.set('ports', db.get('ports').map((port) => port.id === updated.id ? updated : port));
+  db.logAudit({ tenantId: req.tenantId!, actorId: req.user!.id, actorName: req.user!.name, actorRole: req.user!.role, action: enabled ? 'NEUTRAL_CONNECTOR_ENABLED' : 'NEUTRAL_CONNECTOR_DISABLED', targetEntity: 'NeutralIntegrationPort', entityRef: updated.id, correlationId: `COR-PORT-${Date.now()}`, details: `${updated.name} was ${enabled ? 'enabled' : 'disabled'}. Delivery still requires a connector acknowledgement.`, status: 'SUCCESS' });
+  res.json(evaluatedPort(updated));
 });
 
 apiRouter.get('/tenant/integration-exceptions', (req: AuthenticatedRequest, res: Response) => {
@@ -612,6 +761,272 @@ apiRouter.patch('/tenant/integration-exceptions/:id/state', (req: AuthenticatedR
   const updated = { ...existing, state: req.body.state };
   db.set('integrationExceptions', db.get('integrationExceptions').map((item) => item.id === existing.id ? updated : item));
   res.json(updated);
+});
+
+// 2A. PHASE 4 NEUTRAL SUBMISSION EXCHANGE
+apiRouter.get('/exchange/overview', (req: AuthenticatedRequest, res: Response) => {
+  const outbox = db.get('exchangeOutbox').filter((event) => canAccessExchangeBook(req, event.bookOfBusinessId));
+  const visibleIds = new Set(outbox.map((event) => event.id));
+  const acknowledgements = db.get('exchangeAcknowledgements').filter((event) => visibleIds.has(event.outboxEventId));
+  const statusEvents = db.get('exchangeStatusEvents').filter((event) => canAccessExchangeBook(req, event.bookOfBusinessId));
+  const emailIntake = db.get('emailIntakeRecords').filter((event) => event.bookOfBusinessId ? canAccessExchangeBook(req, event.bookOfBusinessId) : Boolean(req.isBrokerageAdmin));
+  const count = (state: ExchangeOutboxEvent['state']) => outbox.filter((event) => event.state === state).length;
+  const unmatchedEmail = emailIntake.filter((event) => event.state === 'Unmatched').length;
+  const summary: ExchangeOverview['summary'] = {
+    total: outbox.length,
+    blocked: count('Blocked'),
+    queued: count('Queued'),
+    awaitingAcknowledgement: count('Awaiting Acknowledgement'),
+    acknowledged: count('Acknowledged'),
+    failed: count('Failed'),
+    reconciliationRequired: count('Reconciliation Required'),
+    unmatchedEmail,
+    attentionRequired: count('Blocked') + count('Awaiting Acknowledgement') + count('Failed') + count('Reconciliation Required') + unmatchedEmail,
+  };
+  res.json({ summary, outbox, acknowledgements, statusEvents, emailIntake } satisfies ExchangeOverview);
+});
+
+apiRouter.post('/exchange/reconcile', (req: AuthenticatedRequest, res: Response) => {
+  if (!req.isBrokerageAdmin) {
+    res.status(403).json({ error: 'Permission Denied', message: 'Only Brokerage Administrators can run exchange reconciliation.' });
+    return;
+  }
+  const timeoutMinutes = Math.max(1, Number(process.env.BROKERPRO_ACK_TIMEOUT_MINUTES || 15));
+  const cutoff = Date.now() - timeoutMinutes * 60 * 1000;
+  const changed: string[] = [];
+  db.transaction((data) => {
+    data.exchangeOutbox = data.exchangeOutbox.map((event) => {
+      if (event.state === 'Awaiting Acknowledgement' && new Date(event.lastAttemptAt || event.updatedAt).getTime() < cutoff) {
+        changed.push(event.id);
+        return { ...event, state: 'Reconciliation Required' as const, updatedAt: new Date().toISOString(), lastError: `No acknowledgement within ${timeoutMinutes} minutes` };
+      }
+      return event;
+    });
+  });
+  changed.forEach((eventId) => {
+    const event = db.get('exchangeOutbox').find((item) => item.id === eventId)!;
+    updateRecordDelivery(event, 'Reconciliation Required', 'Reconciliation required');
+  });
+  db.logAudit({ tenantId: req.tenantId!, actorId: req.user!.id, actorName: req.user!.name, actorRole: req.user!.role, action: 'EXCHANGE_RECONCILIATION_RUN', targetEntity: 'ExchangeOutbox', entityRef: changed.join(',') || 'none', correlationId: `COR-REC-${Date.now()}`, details: `Reconciliation checked acknowledgements and flagged ${changed.length} event(s).`, status: 'SUCCESS' });
+  res.json({ checked: db.get('exchangeOutbox').length, flagged: changed.length, eventIds: changed });
+});
+
+apiRouter.post('/exchange/outbox/:id/requeue', (req: AuthenticatedRequest, res: Response) => {
+  if (!req.isBrokerageAdmin) {
+    res.status(403).json({ error: 'Permission Denied', message: 'Only Brokerage Administrators can requeue exchange events.' });
+    return;
+  }
+  const event = db.get('exchangeOutbox').find((item) => item.id === req.params.id);
+  if (!event) {
+    res.status(404).json({ error: 'Not Found', message: `Exchange event '${req.params.id}' was not found.` });
+    return;
+  }
+  if (!canAccessExchangeBook(req, event.bookOfBusinessId)) {
+    res.status(403).json({ error: 'Book Permission Denied', message: 'The exchange event belongs to an inaccessible book.' });
+    return;
+  }
+  if (!isPortEnabled(event.portId)) {
+    res.status(503).json({ error: 'Integration Not Configured', message: 'Enable the relevant neutral submission port before requeueing this event.' });
+    return;
+  }
+  if (event.state === 'Acknowledged') {
+    res.status(409).json({ error: 'Already Acknowledged', message: 'An acknowledged event cannot be requeued.' });
+    return;
+  }
+  const updated: ExchangeOutboxEvent = { ...event, state: 'Queued', updatedAt: new Date().toISOString(), lastError: undefined };
+  db.set('exchangeOutbox', db.get('exchangeOutbox').map((item) => item.id === updated.id ? updated : item));
+  updateRecordDelivery(updated, 'Queued', 'Queued for neutral handoff');
+  db.logAudit({ tenantId: req.tenantId!, actorId: req.user!.id, actorName: req.user!.name, actorRole: req.user!.role, action: 'EXCHANGE_EVENT_REQUEUED', targetEntity: 'ExchangeOutboxEvent', entityRef: updated.id, correlationId: updated.correlationId, details: `Requeued ${updated.recordType} submission ${updated.submissionId}.`, status: 'SUCCESS' });
+  res.json(updated);
+});
+
+apiRouter.post('/exchange/connector/outbox/claim', (req: AuthenticatedRequest, res: Response) => {
+  const requestedTypes = (Array.isArray(req.body?.recordTypes) ? req.body.recordTypes : ['quote', 'claim']).filter((value: unknown): value is ExchangeRecordType => value === 'quote' || value === 'claim');
+  const portIds = requestedTypes.map((type) => exchangePortByRecordType[type]);
+  if (!requestedTypes.length || !requireConnector(req, res, portIds)) return;
+  const limit = Math.min(50, Math.max(1, Number(req.body?.limit || 10)));
+  const claimedIds = db.get('exchangeOutbox').filter((event) => requestedTypes.includes(event.recordType) && event.state === 'Queued' && isPortEnabled(event.portId)).slice(0, limit).map((event) => event.id);
+  const claimedIdSet = new Set(claimedIds);
+  const now = new Date().toISOString();
+  db.transaction((data) => {
+    data.exchangeOutbox = data.exchangeOutbox.map((event) => claimedIdSet.has(event.id) ? { ...event, state: 'Awaiting Acknowledgement', attemptCount: event.attemptCount + 1, lastAttemptAt: now, updatedAt: now, lastError: undefined } : event);
+  });
+  const claimed = db.get('exchangeOutbox').filter((event) => claimedIdSet.has(event.id));
+  claimed.forEach((event) => updateRecordDelivery(event, 'Awaiting Acknowledgement', 'Awaiting processing acknowledgement'));
+  res.json({ events: claimed, claimedAt: now });
+});
+
+apiRouter.post('/exchange/connector/acknowledgements', (req: AuthenticatedRequest, res: Response) => {
+  const event = db.get('exchangeOutbox').find((item) => item.id === req.body?.outboxEventId);
+  const portId = event?.portId || 'PORT-01';
+  if (!requireConnector(req, res, [portId])) return;
+  const idempotencyKey = String(req.body?.idempotencyKey || '').trim();
+  const externalReference = String(req.body?.externalReference || '').trim();
+  if (!event || !idempotencyKey || !externalReference) {
+    res.status(400).json({ error: 'Invalid Acknowledgement', message: 'A valid outbox event, idempotency key and external reference are required.' });
+    return;
+  }
+  const acknowledgedAt = String(req.body?.acknowledgedAt || new Date().toISOString());
+  const payloadHash = stablePayloadHash({ outboxEventId: event.id, externalReference, acknowledgedAt });
+  const existing = db.get('exchangeAcknowledgements').find((item) => item.idempotencyKey === idempotencyKey);
+  if (existing) {
+    if (existing.payloadHash !== payloadHash) {
+      res.status(409).json({ error: 'Idempotency Conflict', message: 'The acknowledgement idempotency key was reused with a different payload.' });
+      return;
+    }
+    res.json({ duplicate: true, acknowledgement: existing });
+    return;
+  }
+  if (!['Awaiting Acknowledgement', 'Reconciliation Required'].includes(event.state)) {
+    res.status(409).json({ error: 'Event Not Claimed', message: 'The outbox event must be claimed before an acknowledgement can be recorded.' });
+    return;
+  }
+  const acknowledgement: ExchangeAcknowledgement = {
+    id: `ACK-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+    tenantId: event.tenantId,
+    outboxEventId: event.id,
+    recordId: event.recordId,
+    bookOfBusinessId: event.bookOfBusinessId,
+    correlationId: event.correlationId,
+    idempotencyKey,
+    payloadHash,
+    externalReference,
+    acknowledgedAt,
+    receivedAt: new Date().toISOString(),
+  };
+  db.transaction((data) => {
+    data.exchangeAcknowledgements = [acknowledgement, ...data.exchangeAcknowledgements];
+    data.exchangeOutbox = data.exchangeOutbox.map((item) => item.id === event.id ? { ...item, state: 'Acknowledged', acknowledgedAt, externalReference, updatedAt: acknowledgement.receivedAt, lastError: undefined } : item);
+  });
+  updateRecordDelivery(event, 'Acknowledged', 'Processing acknowledgement received');
+  addExternalActivity({ eventType: 'Processing acknowledgement received', description: `Acknowledgement ${acknowledgement.id} was recorded for ${event.recordId}.`, linkedRef: event.recordId, correlationRef: event.correlationId, bookOfBusinessId: event.bookOfBusinessId });
+  addExternalNotification({ title: 'Processing acknowledgement received', description: `${event.recordId} has acknowledgement reference ${externalReference}.`, type: 'success', linkedRef: event.recordId, linkedType: event.recordType });
+  db.logAudit({ tenantId: event.tenantId, actorId: 'neutral-connector', actorName: 'Neutral connector', actorRole: 'Connector', action: 'EXCHANGE_ACKNOWLEDGEMENT_RECORDED', targetEntity: 'ExchangeOutboxEvent', entityRef: event.id, correlationId: event.correlationId, details: `Recorded processing acknowledgement '${externalReference}'.`, status: 'SUCCESS' });
+  res.status(201).json({ duplicate: false, acknowledgement });
+});
+
+apiRouter.post('/exchange/connector/status-events', (req: AuthenticatedRequest, res: Response) => {
+  if (!requireConnector(req, res, ['PORT-04'])) return;
+  const recordType = req.body?.recordType as ExchangeRecordType;
+  const recordId = String(req.body?.recordId || '');
+  const idempotencyKey = String(req.body?.idempotencyKey || '').trim();
+  const sequence = Number(req.body?.sequence);
+  const status = String(req.body?.status || '');
+  const allowedQuoteStatuses: Quote['status'][] = ['Awaiting broker information', 'Ready for internal review', 'Under review', 'Terms received', 'Client review', 'Accepted', 'Declined', 'Closed'];
+  const allowedClaimStatuses: Claim['status'][] = ['Awaiting evidence', 'Ready for internal review', 'Under review', 'Update available', 'In assessment', 'Closed'];
+  const record = recordType === 'quote' ? db.get('quotes').find((item) => item.id === recordId) : recordType === 'claim' ? db.get('claims').find((item) => item.id === recordId) : undefined;
+  if (!record || !idempotencyKey || !Number.isInteger(sequence) || sequence < 1 || (recordType === 'quote' ? !allowedQuoteStatuses.includes(status as Quote['status']) : !allowedClaimStatuses.includes(status as Claim['status']))) {
+    res.status(400).json({ error: 'Invalid Status Event', message: 'Record type, record, positive sequence, idempotency key and broker-safe status are required.' });
+    return;
+  }
+  const outbox = db.get('exchangeOutbox').find((event) => event.recordId === recordId);
+  if (!outbox || outbox.state !== 'Acknowledged') {
+    res.status(409).json({ error: 'Acknowledgement Required', message: 'A processing acknowledgement must be recorded before status updates are accepted.' });
+    return;
+  }
+  const occurredAt = String(req.body?.occurredAt || new Date().toISOString());
+  const externalReference = req.body?.externalReference ? String(req.body.externalReference) : undefined;
+  const payloadHash = stablePayloadHash({ recordType, recordId, sequence, status, occurredAt, externalReference });
+  const existing = db.get('exchangeStatusEvents').find((event) => event.idempotencyKey === idempotencyKey);
+  if (existing) {
+    if (existing.payloadHash !== payloadHash) {
+      res.status(409).json({ error: 'Idempotency Conflict', message: 'The status-event idempotency key was reused with a different payload.' });
+      return;
+    }
+    res.json({ duplicate: true, event: existing });
+    return;
+  }
+  const previousSequence = Math.max(0, ...db.get('exchangeStatusEvents').filter((event) => event.recordId === recordId && event.disposition === 'Applied').map((event) => event.sequence));
+  const disposition: ExchangeStatusEvent['disposition'] = sequence <= previousSequence ? 'Stale' : 'Applied';
+  const statusEvent: ExchangeStatusEvent = {
+    id: `STS-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+    tenantId: outbox.tenantId,
+    recordType,
+    recordId,
+    bookOfBusinessId: outbox.bookOfBusinessId,
+    correlationId: outbox.correlationId,
+    idempotencyKey,
+    payloadHash,
+    externalReference,
+    sequence,
+    status,
+    occurredAt,
+    receivedAt: new Date().toISOString(),
+    disposition,
+  };
+  db.transaction((data) => {
+    data.exchangeStatusEvents = [statusEvent, ...data.exchangeStatusEvents];
+    if (disposition === 'Applied' && recordType === 'quote') data.quotes = data.quotes.map((item) => item.id === recordId ? { ...item, status: status as Quote['status'], lastActivity: statusEvent.receivedAt } : item);
+    if (disposition === 'Applied' && recordType === 'claim') data.claims = data.claims.map((item) => item.id === recordId ? { ...item, status: status as Claim['status'] } : item);
+  });
+  if (disposition === 'Applied') {
+    addExternalActivity({ eventType: 'Status update received', description: `${recordId} changed to '${status}'.`, linkedRef: recordId, correlationRef: outbox.correlationId, bookOfBusinessId: outbox.bookOfBusinessId });
+    addExternalNotification({ title: 'Status update received', description: `${recordId} is now ${status}.`, type: 'info', linkedRef: recordId, linkedType: recordType });
+  }
+  db.logAudit({ tenantId: outbox.tenantId, actorId: 'neutral-status-feed', actorName: 'Neutral status feed', actorRole: 'Connector', action: disposition === 'Applied' ? 'STATUS_EVENT_APPLIED' : 'STALE_STATUS_EVENT_RECORDED', targetEntity: recordType === 'quote' ? 'Quote' : 'Claim', entityRef: recordId, correlationId: outbox.correlationId, details: `Status event sequence ${sequence} was ${disposition.toLowerCase()}.`, status: disposition === 'Applied' ? 'SUCCESS' : 'DENIED' });
+  res.status(disposition === 'Applied' ? 201 : 202).json({ duplicate: false, event: statusEvent });
+});
+
+apiRouter.post('/exchange/connector/email-intake', (req: AuthenticatedRequest, res: Response) => {
+  if (!requireConnector(req, res, ['PORT-06'])) return;
+  if (req.body?.body || req.body?.bodyText || req.body?.html) {
+    res.status(400).json({ error: 'Email Body Rejected', message: 'Phase 4 accepts reconciliation metadata only; email message bodies are not accepted.' });
+    return;
+  }
+  const messageId = String(req.body?.messageId || '').trim();
+  const idempotencyKey = String(req.body?.idempotencyKey || messageId).trim();
+  const subject = String(req.body?.subject || '').trim();
+  const senderDisplay = String(req.body?.senderDisplay || '').trim();
+  const receivedAt = String(req.body?.receivedAt || new Date().toISOString());
+  if (!messageId || !idempotencyKey || !subject) {
+    res.status(400).json({ error: 'Invalid Email Intake', message: 'Message ID, idempotency key and subject metadata are required. Email bodies are not accepted.' });
+    return;
+  }
+  const payloadHash = stablePayloadHash({ messageId, subject, senderDisplay, receivedAt, linkedRecordId: req.body?.linkedRecordId || '' });
+  const existing = db.get('emailIntakeRecords').find((event) => event.idempotencyKey === idempotencyKey || event.messageId === messageId);
+  if (existing) {
+    if (existing.payloadHash !== payloadHash) {
+      res.status(409).json({ error: 'Idempotency Conflict', message: 'The email-intake identifier was reused with different metadata.' });
+      return;
+    }
+    res.json({ duplicate: true, emailIntake: existing });
+    return;
+  }
+  const explicitReference = String(req.body?.linkedRecordId || '').trim();
+  const detectedReference = explicitReference || subject.match(/(?:SUB-HRS-(?:CLM-)?\d{4}-[A-Z0-9]+|(?:QT|CLM)-\d{4}-[A-Z0-9]+)/i)?.[0]?.toUpperCase() || '';
+  const quote = db.get('quotes').find((item) => item.id === detectedReference || item.submissionLedgerRef?.submissionId === detectedReference);
+  const claim = db.get('claims').find((item) => item.id === detectedReference || item.submissionLedgerRef?.submissionId === detectedReference);
+  const policy = db.get('policies').find((item) => item.id === detectedReference || item.policyNumber === detectedReference);
+  const client = db.get('clients').find((item) => item.id === detectedReference);
+  const linked = quote || claim || policy || client;
+  const linkedRecordType: EmailIntakeRecord['linkedRecordType'] | undefined = quote ? 'quote' : claim ? 'claim' : policy ? 'policy' : client ? 'client' : undefined;
+  const correlationId = quote?.submissionLedgerRef?.correlationId || claim?.submissionLedgerRef?.correlationId || `COR-EML-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+  const emailIntake: EmailIntakeRecord = {
+    id: `EML-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+    tenantId: 'hrs-insurance',
+    messageId,
+    idempotencyKey,
+    payloadHash,
+    correlationId,
+    subject,
+    senderDisplay,
+    receivedAt,
+    recordedAt: new Date().toISOString(),
+    linkedRecordId: linked?.id,
+    linkedRecordType,
+    bookOfBusinessId: linked?.bookOfBusinessId,
+    state: linked ? 'Matched' : 'Unmatched',
+  };
+  db.transaction((data) => {
+    data.emailIntakeRecords = [emailIntake, ...data.emailIntakeRecords];
+    if (!linked) data.integrationExceptions = [{ id: `INT-EX-${crypto.randomBytes(5).toString('hex').toUpperCase()}`, portId: 'PORT-06', correlationId, occurredAt: emailIntake.recordedAt, summary: `Unmatched email intake metadata: ${subject}`, state: 'Open' }, ...data.integrationExceptions];
+  });
+  if (linked && linkedRecordType) {
+    addExternalActivity({ eventType: 'Email intake matched', description: `Email metadata '${subject}' was matched to ${linked.id}.`, linkedRef: linked.id, correlationRef: correlationId, bookOfBusinessId: linked.bookOfBusinessId });
+    addExternalNotification({ title: 'Email intake matched', description: `New email metadata was matched to ${linked.id}.`, type: 'info', linkedRef: linked.id, linkedType: linkedRecordType });
+  }
+  db.logAudit({ tenantId: 'hrs-insurance', actorId: 'neutral-email-intake', actorName: 'Neutral email intake', actorRole: 'Connector', action: linked ? 'EMAIL_INTAKE_MATCHED' : 'EMAIL_INTAKE_UNMATCHED', targetEntity: 'EmailIntakeRecord', entityRef: emailIntake.id, correlationId, details: linked ? `Matched message metadata to ${linked.id}.` : 'Recorded unmatched message metadata for reconciliation.', status: linked ? 'SUCCESS' : 'DENIED' });
+  res.status(201).json({ duplicate: false, emailIntake });
 });
 
 // 3. STAFF & MEMBERSHIP MANAGEMENT
@@ -946,6 +1361,7 @@ apiRouter.post('/quotes', (req: AuthenticatedRequest, res: Response) => {
   const correlationId = `COR-${Math.floor(100000 + Math.random() * 899999)}-QT`;
   const idempotency = idempotencyKey || `IDEMP-QT-${uuid}`;
   const nowIso = new Date().toISOString();
+  const submissionPortEnabled = isPortEnabled('PORT-01');
 
   const ledgerEntry: SubmissionLedgerEntry = {
     submissionId: subId,
@@ -955,9 +1371,11 @@ apiRouter.post('/quotes', (req: AuthenticatedRequest, res: Response) => {
     receivedAt: nowIso,
     correlationId,
     idempotencyKey: idempotency,
-    deliveryState: 'Integration Not Configured',
-    brokerStatus: 'Recorded (BrokerPro)',
-    receiptWording: `Your submission has been recorded in BrokerPro (Ref: ${subId}). Internal processing integration is not yet active for this pilot.`,
+    deliveryState: submissionPortEnabled ? 'Queued' : 'Integration Not Configured',
+    brokerStatus: submissionPortEnabled ? 'Queued for neutral handoff' : 'Recorded (BrokerPro)',
+    receiptWording: submissionPortEnabled
+      ? `Your submission has been recorded in BrokerPro (Ref: ${subId}) and queued for neutral processing handoff. This does not confirm receipt by a processing service.`
+      : `Your submission has been recorded in BrokerPro (Ref: ${subId}). Processing integration is not configured.`,
   };
 
   const newQuote: Quote & { _payloadHash?: string } = {
@@ -979,9 +1397,11 @@ apiRouter.post('/quotes', (req: AuthenticatedRequest, res: Response) => {
     submissionLedgerRef: ledgerEntry,
     _payloadHash: payloadHash,
   };
+  const outboxEvent = createOutboxEvent('quote', newQuote, ledgerEntry, payloadHash, nowIso);
 
   db.transaction((data) => {
     data.quotes = [newQuote, ...data.quotes];
+    data.exchangeOutbox = [outboxEvent, ...data.exchangeOutbox];
   });
 
   addActivity(req, { eventType: 'Quote recorded', description: `Quote ${quoteId} was recorded in BrokerPro.`, linkedRef: quoteId, correlationRef: correlationId, bookOfBusinessId: targetBookId });
@@ -996,7 +1416,7 @@ apiRouter.post('/quotes', (req: AuthenticatedRequest, res: Response) => {
     targetEntity: 'Quote',
     entityRef: quoteId,
     correlationId,
-    details: `Recorded quote submission in BrokerPro ledger (SubId: ${subId}). Provider delivery state: Integration Not Configured.`,
+    details: `Recorded quote submission in BrokerPro ledger (SubId: ${subId}). Neutral exchange state: ${outboxEvent.state}.`,
     status: 'SUCCESS',
   });
 
@@ -1126,6 +1546,7 @@ apiRouter.post('/claims', (req: AuthenticatedRequest, res: Response) => {
   const correlationId = `COR-${Math.floor(100000 + Math.random() * 899999)}-CLM`;
   const idempotency = idempotencyKey || `IDEMP-CLM-${uuid}`;
   const nowIso = new Date().toISOString();
+  const submissionPortEnabled = isPortEnabled('PORT-02');
 
   const ledgerEntry: SubmissionLedgerEntry = {
     submissionId: subId,
@@ -1135,9 +1556,11 @@ apiRouter.post('/claims', (req: AuthenticatedRequest, res: Response) => {
     receivedAt: nowIso,
     correlationId,
     idempotencyKey: idempotency,
-    deliveryState: 'Integration Not Configured',
-    brokerStatus: 'Recorded (BrokerPro)',
-    receiptWording: `Your claim submission has been recorded in BrokerPro (Ref: ${subId}). Internal processing integration is not yet active for this pilot.`,
+    deliveryState: submissionPortEnabled ? 'Queued' : 'Integration Not Configured',
+    brokerStatus: submissionPortEnabled ? 'Queued for neutral handoff' : 'Recorded (BrokerPro)',
+    receiptWording: submissionPortEnabled
+      ? `Your claim submission has been recorded in BrokerPro (Ref: ${subId}) and queued for neutral processing handoff. This does not confirm receipt by a processing service.`
+      : `Your claim submission has been recorded in BrokerPro (Ref: ${subId}). Processing integration is not configured.`,
   };
 
   const newClaim: Claim & { _payloadHash?: string } = {
@@ -1167,10 +1590,12 @@ apiRouter.post('/claims', (req: AuthenticatedRequest, res: Response) => {
     exceptionCategory: 'Document Pending',
     bookOfBusinessId: targetBookId,
   };
+  const outboxEvent = createOutboxEvent('claim', newClaim, ledgerEntry, payloadHash, nowIso);
 
   db.transaction((data) => {
     data.claims = [newClaim, ...data.claims];
     data.actions = [actionItem, ...data.actions];
+    data.exchangeOutbox = [outboxEvent, ...data.exchangeOutbox];
   });
 
   addActivity(req, { eventType: 'FNOL recorded', description: `FNOL ${claimId} was recorded in BrokerPro.`, linkedRef: claimId, correlationRef: correlationId, bookOfBusinessId: targetBookId });
@@ -1185,7 +1610,7 @@ apiRouter.post('/claims', (req: AuthenticatedRequest, res: Response) => {
     targetEntity: 'Claim',
     entityRef: claimId,
     correlationId,
-    details: `Recorded FNOL claim submission in BrokerPro ledger (SubId: ${subId}). Provider delivery state: Integration Not Configured.`,
+    details: `Recorded FNOL claim submission in BrokerPro ledger (SubId: ${subId}). Neutral exchange state: ${outboxEvent.state}.`,
     status: 'SUCCESS',
   });
 

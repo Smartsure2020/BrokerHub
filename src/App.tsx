@@ -52,6 +52,9 @@ import {
   CommunicationDraft,
   BrokerageWorkspaceRecord,
   IntegrationException,
+  ExchangeOverview,
+  ExchangeOutboxEvent,
+  EmailIntakeRecord,
   DocumentItem,
   DraftItem,
   NeutralIntegrationPort,
@@ -83,6 +86,7 @@ type WorkspaceData = {
   drafts: DraftItem[];
   ports: NeutralIntegrationPort[];
   integrationExceptions: IntegrationException[];
+  exchange: ExchangeOverview;
   sla: SLAPreferences;
 };
 
@@ -93,6 +97,7 @@ const emptyWorkspace: WorkspaceData = {
   },
   books: [], staff: [], clients: [], quotes: [], claims: [], documents: [], actions: [], policies: [],
   notifications: [], communications: [], activities: [], drafts: [], ports: [], integrationExceptions: [],
+  exchange: { summary: { total: 0, blocked: 0, queued: 0, awaitingAcknowledgement: 0, acknowledged: 0, failed: 0, reconciliationRequired: 0, unmatchedEmail: 0, attentionRequired: 0 }, outbox: [], acknowledgements: [], statusEvents: [], emailIntake: [] },
   sla: { urgentThresholdHours: 24, overdueThresholdHours: 48, renewalWarningDays: 60, dashboardPriorityOrdering: 'urgent-first' },
 };
 
@@ -105,10 +110,11 @@ const navItems: Array<{ id: ViewTab; label: string; icon: typeof Home }> = [
   { id: 'claims', label: 'Claims', icon: BriefcaseBusiness },
   { id: 'documents', label: 'Documents', icon: FolderOpen },
   { id: 'communications', label: 'Communications', icon: MessageSquare },
+  { id: 'exchange', label: 'Submission Exchange', icon: RefreshCw },
   { id: 'brokerage-admin', label: 'Brokerage Administration', icon: Settings },
 ];
 
-const durableScreens: ViewTab[] = ['dashboard', 'actions-required', 'clients', 'client-detail', 'policies', 'policy-detail', 'quotes', 'new-quote', 'quote-detail', 'claims', 'fnol-claim', 'claim-detail', 'documents', 'communications', 'brokerage-admin', 'platform-control'];
+const durableScreens: ViewTab[] = ['dashboard', 'actions-required', 'clients', 'client-detail', 'policies', 'policy-detail', 'quotes', 'new-quote', 'quote-detail', 'claims', 'fnol-claim', 'claim-detail', 'documents', 'communications', 'exchange', 'brokerage-admin', 'platform-control'];
 
 function readRouteState() {
   const params = new URLSearchParams(window.location.search);
@@ -148,7 +154,7 @@ function formatDateOnly(value?: string) {
 
 function StatusBadge({ value }: { value?: string }) {
   const text = value || 'Not set';
-  const tone = /integration|not configured/i.test(text) ? 'amber' : /draft/i.test(text) ? 'slate' : /awaiting|review|terms|update|pending/i.test(text) ? 'blue' : /declined|overdue|urgent/i.test(text) ? 'red' : /accepted|recorded|closed|active/i.test(text) ? 'green' : 'slate';
+  const tone = /integration|not configured|queued|stale/i.test(text) ? 'amber' : /draft/i.test(text) ? 'slate' : /awaiting|review|terms|update|pending/i.test(text) ? 'blue' : /declined|overdue|urgent|blocked|failed|reconciliation|required|unmatched/i.test(text) ? 'red' : /accepted|recorded|closed|active|acknowledged|configured|applied|matched/i.test(text) ? 'green' : 'slate';
   return <span className={`status-badge ${tone}`}>{text}</span>;
 }
 
@@ -251,10 +257,10 @@ function App() {
   const loadWorkspace = async () => {
     setLoading(true); setLoadError('');
     try {
-      const [branding, books, staff, clients, quotes, claims, documents, actions, policies, notifications, communications, activities, drafts, ports, integrationExceptions, sla] = await Promise.all([
-        api.getBranding(), api.getBooks(), api.getStaff(), api.getClients(), api.getQuotes(), api.getClaims(), api.getDocuments(), api.getActions(), api.getPolicies(), api.getNotifications(), api.getCommunications(), api.getActivities(), api.getDrafts(), api.getPorts(), api.getIntegrationExceptions(), api.getSlaPreferences(),
+      const [branding, books, staff, clients, quotes, claims, documents, actions, policies, notifications, communications, activities, drafts, ports, integrationExceptions, exchange, sla] = await Promise.all([
+        api.getBranding(), api.getBooks(), api.getStaff(), api.getClients(), api.getQuotes(), api.getClaims(), api.getDocuments(), api.getActions(), api.getPolicies(), api.getNotifications(), api.getCommunications(), api.getActivities(), api.getDrafts(), api.getPorts(), api.getIntegrationExceptions(), api.getExchangeOverview(), api.getSlaPreferences(),
       ]);
-      setWorkspace({ branding, books, staff, clients, quotes, claims, documents, actions, policies, notifications, communications, activities, drafts, ports, integrationExceptions, sla });
+      setWorkspace({ branding, books, staff, clients, quotes, claims, documents, actions, policies, notifications, communications, activities, drafts, ports, integrationExceptions, exchange, sla });
     } catch (err: any) {
       if (err.status === 401) { clearSession(); setUser(null); }
       setLoadError(err.message || 'The workspace could not be loaded.');
@@ -456,6 +462,7 @@ function ScreenRouter({ screen, workspace, user, navigate, refresh, selectedClie
   if (screen === 'claim-detail') return <ClaimDetailScreen {...common} claimId={selectedClaimId} back={() => navigate('claims')} />;
   if (screen === 'documents') return <DocumentsScreen {...common} />;
   if (screen === 'communications') return <CommunicationsScreen {...common} />;
+  if (screen === 'exchange') return <ExchangeScreen {...common} />;
   if (screen === 'brokerage-admin') return <AdminScreen {...common} />;
   return <DashboardScreen {...common} />;
 }
@@ -637,29 +644,764 @@ function CommunicationsScreen({ workspace, refresh }: any) { const [tab, setTab]
 
 function CommunicationModal({ workspace, onClose, onSaved }: any) { const records = [...workspace.quotes.map((item: Quote) => ({ id: item.id, clientName: item.clientName, book: item.bookOfBusinessId })), ...workspace.claims.map((item: Claim) => ({ id: item.id, clientName: item.clientName, book: item.bookOfBusinessId })), ...workspace.clients.map((item: Client) => ({ id: item.id, clientName: item.name, book: item.bookOfBusinessId }))]; const [form, setForm] = useState<any>({ linkedRef: '', channel: 'Email draft', recipientDisplay: '', subject: '', body: '' }); const [error, setError] = useState(''); const [saving, setSaving] = useState(false); const submit = async (event: React.FormEvent) => { event.preventDefault(); const record = records.find((item) => item.id === form.linkedRef); setSaving(true); try { await api.createCommunication({ ...form, clientName: record?.clientName, bookOfBusinessId: record?.book }); await onSaved(); } catch (err: any) { setError(err.message); } finally { setSaving(false); } }; return <Modal title="New communication draft" onClose={onClose}><form className="stack-form" onSubmit={submit}><label>Linked record<select required value={form.linkedRef} onChange={(e) => setForm({ ...form, linkedRef: e.target.value })}><option value="">Select a record</option>{records.map((item) => <option key={item.id} value={item.id}>{item.id} · {item.clientName}</option>)}</select></label><label>Channel<select value={form.channel} onChange={(e) => setForm({ ...form, channel: e.target.value })}><option>Email draft</option><option>Phone note</option><option>BrokerPro note</option></select></label><label>Recipient display<input value={form.recipientDisplay} onChange={(e) => setForm({ ...form, recipientDisplay: e.target.value })} /></label><label>Subject<input value={form.subject} onChange={(e) => setForm({ ...form, subject: e.target.value })} /></label><label>Body<textarea required value={form.body} onChange={(e) => setForm({ ...form, body: e.target.value })} /></label><p className="callout"><Info size={16} /> Delivery integration is not configured. This record can be copied or downloaded; it cannot be sent from BrokerPro.</p>{error && <InlineError message={error} />}<div className="modal-actions"><Button variant="secondary" type="button" onClick={onClose}>Cancel</Button><Button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save draft'}</Button></div></form></Modal>; }
 
-function BrokerageAdminScreen({ workspace, refresh }: any) {
-  const [tab, setTab] = useState('Branding');
-  const [branding, setBranding] = useState(workspace.branding);
+function ExchangeScreen({ workspace, user, refresh }: any) {
+  const [tab, setTab] = useState<'outbox' | 'email' | 'status'>('outbox');
+  const [stateFilter, setStateFilter] = useState('all');
+  const [typeFilter, setTypeFilter] = useState('all');
   const [message, setMessage] = useState('');
-  const [inviteForm, setInviteForm] = useState({ name: '', email: '', role: 'Senior Commercial Broker', assignedBooks: [] as string[] });
-  const [inviteResult, setInviteResult] = useState<any>();
-  const [newBookName, setNewBookName] = useState('');
-  const [bookAssignments, setBookAssignments] = useState<Record<string, string>>({});
-  const [portEdits, setPortEdits] = useState<Record<string, any>>({});
-  const [exceptionForm, setExceptionForm] = useState({ portId: workspace.ports[0]?.id || '', summary: '' });
-  const [exceptionMessage, setExceptionMessage] = useState('');
-  useEffect(() => { setBranding(workspace.branding); setPortEdits(Object.fromEntries(workspace.ports.map((port: NeutralIntegrationPort) => [port.id, { owner: port.owner || '', environment: port.environment || 'Not selected', metadataState: port.metadataState || 'Unconfigured', supportContact: port.supportContact || '' }]))); if (!exceptionForm.portId && workspace.ports[0]) setExceptionForm((current) => ({ ...current, portId: workspace.ports[0].id })); }, [workspace.branding, workspace.ports]);
-  const saveBranding = async () => { try { const result = await api.updateBranding(branding); setBranding(result.branding); setMessage('Branding saved on the server.'); await refresh(); } catch (err: any) { setMessage(err.message || 'Branding save failed.'); } };
-  const invite = async (event: React.FormEvent) => { event.preventDefault(); setMessage(''); try { const result = await api.inviteStaff(inviteForm); setInviteResult(result); setInviteForm({ name: '', email: '', role: 'Senior Commercial Broker', assignedBooks: [] }); await refresh(); } catch (err: any) { setMessage(err.message || 'Invitation was rejected by the server.'); } };
-  const updateStatus = async (member: StaffMember, status: StaffMember['status']) => { try { await api.updateStaffStatus(member.id, status); setMessage(`Status for ${member.name} confirmed by the server.`); await refresh(); } catch (err: any) { setMessage(err.message || 'Staff status update failed.'); } };
-  const createBook = async (event: React.FormEvent) => { event.preventDefault(); if (!newBookName.trim()) return; try { await api.createBook(newBookName.trim()); setNewBookName(''); setMessage('Book of business created on the server.'); await refresh(); } catch (err: any) { setMessage(err.message || 'Book creation failed.'); } };
-  const assignBook = async (book: BookOfBusiness) => { const staffId = bookAssignments[book.id]; if (!staffId) return; try { await api.assignBook(book.id, staffId); setMessage('Book assignment confirmed by the server.'); await refresh(); } catch (err: any) { setMessage(err.message || 'Book assignment failed.'); } };
-  const savePort = async (port: NeutralIntegrationPort) => { try { await api.updatePortMetadata(port.id, portEdits[port.id]); setMessage('Connector metadata saved. Port remains Integration Not Configured.'); await refresh(); } catch (err: any) { setMessage(err.message || 'Connector metadata update failed.'); } };
-  const queueException = async (event: React.FormEvent) => { event.preventDefault(); try { await api.createIntegrationException(exceptionForm); setExceptionForm((current) => ({ ...current, summary: '' })); setExceptionMessage('Exception queued on the server. No external message was delivered.'); await refresh(); } catch (err: any) { setExceptionMessage(err.message || 'Exception could not be queued.'); } };
-  return <div className="content-stack"><PageHeader eyebrow="Administration" title="Brokerage Administration" description="Server-confirmed membership, books and neutral connector metadata for this brokerage workspace." /><div className="tab-bar">{['Branding', 'Staff', 'Books of business', 'SLA preferences', 'Integrations'].map((item) => <button className={tab === item ? 'active' : ''} key={item} onClick={() => setTab(item)}>{item}</button>)}</div>{message && <InlineNotice message={message} />}{tab === 'Branding' && <section className="panel admin-grid"><div className="stack-form"><label>Brokerage name<input value={branding.brokerageName} onChange={(e) => setBranding({ ...branding, brokerageName: e.target.value })} /></label><label>Logo URL<input value={branding.logoUrl} onChange={(e) => setBranding({ ...branding, logoUrl: e.target.value })} /></label><div className="two-col"><label>Primary colour<input type="color" value={branding.primaryColor} onChange={(e) => setBranding({ ...branding, primaryColor: e.target.value })} /></label><label>Accent colour<input type="color" value={branding.accentColor} onChange={(e) => setBranding({ ...branding, accentColor: e.target.value })} /></label></div><label>Co-branding text<input value={branding.coBrandingText} onChange={(e) => setBranding({ ...branding, coBrandingText: e.target.value })} /></label><Button onClick={saveBranding}><Check size={16} /> Save branding</Button></div><div className="branding-preview" style={{ '--preview-primary': branding.primaryColor, '--preview-accent': branding.accentColor } as React.CSSProperties}><p className="eyebrow">Live preview</p><div className="preview-brand"><span className="brand-mark small">BP</span><strong>{branding.brokerageName || 'Brokerage workspace'}</strong></div><div className="preview-card"><span style={{ background: branding.accentColor }} /><div><strong>BrokerPro workspace</strong><small>{branding.coBrandingText}</small></div></div></div></section>}{tab === 'Staff' && <div className="admin-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">Membership</p><h2>Staff status</h2></div><UserPlus size={20} /></div><div className="responsive-table"><table><thead><tr><th>Staff</th><th>Status</th><th>Role</th><th>Assigned books</th></tr></thead><tbody>{workspace.staff.map((member: StaffMember) => <tr key={member.id}><td><strong>{member.name}</strong><small>{member.email}</small></td><td><select aria-label={`Status for ${member.name}`} value={member.status} onChange={(event) => updateStatus(member, event.target.value as StaffMember['status'])}><option>Active</option><option>Invited</option><option>Suspended</option></select></td><td>{member.role}</td><td>{member.assignedBooks.join(', ') || 'None assigned'}</td></tr>)}</tbody></table></div></section><section className="panel"><div className="panel-heading"><div><p className="eyebrow">Invitation</p><h2>Invite staff member</h2></div><Mail size={20} /></div><form className="stack-form" onSubmit={invite}><div className="two-col"><label>Name<input required value={inviteForm.name} onChange={(e) => setInviteForm({ ...inviteForm, name: e.target.value })} /></label><label>Email<input required type="email" value={inviteForm.email} onChange={(e) => setInviteForm({ ...inviteForm, email: e.target.value })} /></label></div><label>Role<select value={inviteForm.role} onChange={(e) => setInviteForm({ ...inviteForm, role: e.target.value })}><option>Senior Commercial Broker</option><option>Claims Liaison</option><option>Brokerage Administrator (HRS)</option><option>Auditor / Read-Only</option></select></label><label>Initial books<select multiple value={inviteForm.assignedBooks} onChange={(e) => setInviteForm({ ...inviteForm, assignedBooks: Array.from(e.target.selectedOptions).map((option: HTMLOptionElement) => option.value) })}>{workspace.books.map((book: BookOfBusiness) => <option key={book.id} value={book.id}>{book.name}</option>)}</select></label><Button type="submit">Create invitation</Button></form>{inviteResult && <div className="token-reveal"><InlineNotice message="Invitation created. Copy the token now; it is not returned again." /><label>Invitation token<input readOnly value={inviteResult.inviteToken} onFocus={(e) => e.currentTarget.select()} /></label><Button variant="secondary" onClick={() => navigator.clipboard?.writeText(inviteResult.inviteToken)}>Copy token</Button></div>}</section></div>}{tab === 'Books of business' && <div className="admin-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">Portfolio structure</p><h2>Books of business</h2></div><BriefcaseBusiness size={20} /></div><form className="inline-form" onSubmit={createBook}><input aria-label="New book name" placeholder="New book name" value={newBookName} onChange={(e) => setNewBookName(e.target.value)} /><Button type="submit"><Plus size={16} /> Create book</Button></form><div className="responsive-table"><table><thead><tr><th>Book</th><th>Assigned staff</th><th>Records</th><th>Confirm assignment</th></tr></thead><tbody>{workspace.books.map((book: BookOfBusiness) => <tr key={book.id}><td><strong>{book.name}</strong><small>{book.id}</small></td><td>{workspace.staff.filter((member: StaffMember) => member.assignedBooks.includes(book.id)).map((member: StaffMember) => member.name).join(', ') || 'Unassigned'}</td><td>{workspace.clients.filter((item: Client) => item.bookOfBusinessId === book.id).length} clients · {workspace.quotes.filter((item: Quote) => item.bookOfBusinessId === book.id).length} quotes · {workspace.claims.filter((item: Claim) => item.bookOfBusinessId === book.id).length} claims</td><td><select aria-label={`Assign ${book.name}`} value={bookAssignments[book.id] || ''} onChange={(e) => setBookAssignments({ ...bookAssignments, [book.id]: e.target.value })}><option value="">Select staff</option>{workspace.staff.filter((member: StaffMember) => member.status !== 'Suspended').map((member: StaffMember) => <option key={member.id} value={member.id}>{member.name}</option>)}</select><button className="micro-button" disabled={!bookAssignments[book.id]} onClick={() => assignBook(book)}>Confirm</button></td></tr>)}</tbody></table></div></section></div>}{tab === 'SLA preferences' && <SlaPanel preferences={workspace.sla} refresh={refresh} />}{tab === 'Integrations' && <div className="admin-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">Neutral ports</p><h2>Connector metadata</h2></div><StatusBadge value="Integration Not Configured" /></div><p className="callout"><Info size={16} /> Metadata is administrative only. No email, policy, claims, underwriting, document, notification or payment operation is sent externally.</p><div className="integration-metadata-list">{workspace.ports.map((port: NeutralIntegrationPort) => <div className="integration-metadata-row" key={port.id}><div><strong>{port.name}</strong><small>{port.responsibility}</small><StatusBadge value={port.status} /></div><div className="integration-metadata-form"><input aria-label={`Owner for ${port.name}`} placeholder="Owner" value={portEdits[port.id]?.owner || ''} onChange={(e) => setPortEdits({ ...portEdits, [port.id]: { ...portEdits[port.id], owner: e.target.value } })} /><select aria-label={`Environment for ${port.name}`} value={portEdits[port.id]?.environment || 'Not selected'} onChange={(e) => setPortEdits({ ...portEdits, [port.id]: { ...portEdits[port.id], environment: e.target.value } })}><option>Not selected</option><option>Sandbox</option><option>Pilot</option><option>Production</option></select><select aria-label={`Metadata state for ${port.name}`} value={portEdits[port.id]?.metadataState || 'Unconfigured'} onChange={(e) => setPortEdits({ ...portEdits, [port.id]: { ...portEdits[port.id], metadataState: e.target.value } })}><option>Unconfigured</option><option>Standby</option><option>Exception</option></select><input aria-label={`Support contact for ${port.name}`} placeholder="Support contact" value={portEdits[port.id]?.supportContact || ''} onChange={(e) => setPortEdits({ ...portEdits, [port.id]: { ...portEdits[port.id], supportContact: e.target.value } })} /><Button variant="secondary" onClick={() => savePort(port)}>Save metadata</Button><small>Last checked: {port.lastCheckedAt ? formatDate(port.lastCheckedAt) : 'Not checked'}</small></div></div>)}</div></section><section className="panel"><div className="panel-heading"><div><p className="eyebrow">Exception queue</p><h2>Integration exceptions</h2></div><ClipboardList size={20} /></div>{exceptionMessage && <InlineNotice message={exceptionMessage} />}<form className="inline-form" onSubmit={queueException}><select aria-label="Exception port" value={exceptionForm.portId} onChange={(e) => setExceptionForm({ ...exceptionForm, portId: e.target.value })}>{workspace.ports.map((port: NeutralIntegrationPort) => <option key={port.id} value={port.id}>{port.name}</option>)}</select><input required aria-label="Exception summary" placeholder="Exception summary" value={exceptionForm.summary} onChange={(e) => setExceptionForm({ ...exceptionForm, summary: e.target.value })} /><Button type="submit">Queue exception</Button></form>{workspace.integrationExceptions.length === 0 ? <EmptyState icon={CheckCircle2} title="No integration exceptions" body="Exceptions will remain local and carry a correlation reference." /> : <div className="responsive-table"><table><thead><tr><th>Exception</th><th>Port</th><th>Correlation</th><th>State</th></tr></thead><tbody>{workspace.integrationExceptions.map((item: IntegrationException) => <tr key={item.id}><td><strong>{item.id}</strong><small>{item.summary}</small></td><td>{workspace.ports.find((port: NeutralIntegrationPort) => port.id === item.portId)?.name || item.portId}</td><td>{item.correlationId}</td><td><select aria-label={`State for ${item.id}`} value={item.state} onChange={async (e) => { try { await api.updateIntegrationExceptionState(item.id, e.target.value as IntegrationException['state']); await refresh(); } catch (err: any) { setExceptionMessage(err.message); } }}><option>Open</option><option>Acknowledged</option><option>Resolved</option></select></td></tr>)}</tbody></table></div>}</section></div>}</div>;
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState('');
+  const isAdmin = user.role.includes('Administrator') || user.role.includes('Operations Manager');
+  const overview: ExchangeOverview = workspace.exchange;
+  const outbox = overview.outbox.filter((event: ExchangeOutboxEvent) => (stateFilter === 'all' || event.state === stateFilter) && (typeFilter === 'all' || event.recordType === typeFilter));
+  const reconcile = async () => {
+    setBusy('reconcile'); setMessage(''); setError('');
+    try { const result = await api.runExchangeReconciliation(); setMessage(`Reconciliation checked ${result.checked} event(s) and flagged ${result.flagged}.`); await refresh(); }
+    catch (err: any) { setError(err.message || 'Reconciliation could not be completed.'); }
+    finally { setBusy(''); }
+  };
+  const requeue = async (event: ExchangeOutboxEvent) => {
+    setBusy(event.id); setMessage(''); setError('');
+    try { await api.requeueExchangeEvent(event.id); setMessage(`${event.submissionId} was requeued. Delivery is not confirmed until acknowledgement.`); await refresh(); }
+    catch (err: any) { setError(err.message || 'The event could not be requeued.'); }
+    finally { setBusy(''); }
+  };
+  return <div className="content-stack"><PageHeader eyebrow="Phase 4 exchange" title="Submission Exchange & Reconciliation" description="Trace every quote and FNOL from local receipt through neutral handoff, acknowledgement and broker-safe status updates." actions={isAdmin ? <Button onClick={reconcile} disabled={busy === 'reconcile'}><RefreshCw size={16} /> {busy === 'reconcile' ? 'Reconciling…' : 'Run reconciliation'}</Button> : undefined} />
+    <div className="stat-grid exchange-stats"><StatCard label="Total submissions" value={overview.summary.total} hint="Durable outbox events" icon={LayoutList} /><StatCard label="Attention required" value={overview.summary.attentionRequired} hint="Blocked, unacknowledged or unmatched" icon={AlertCircle} /><StatCard label="Awaiting acknowledgement" value={overview.summary.awaitingAcknowledgement} hint="Claimed by a neutral connector" icon={Clock3} /><StatCard label="Acknowledged" value={overview.summary.acknowledged} hint="Processing receipt recorded" icon={CheckCircle2} /><StatCard label="Unmatched email" value={overview.summary.unmatchedEmail} hint="Requires reconciliation" icon={Mail} /></div>
+    {message && <InlineNotice message={message} />}{error && <InlineError message={error} />}
+    <p className="callout"><Info size={16} /> A queued or claimed event is not delivered. Only a recorded connector acknowledgement changes the delivery state to Acknowledged.</p>
+    <div className="tab-bar"><button className={tab === 'outbox' ? 'active' : ''} onClick={() => setTab('outbox')}>Submission outbox</button><button className={tab === 'email' ? 'active' : ''} onClick={() => setTab('email')}>Email intake</button><button className={tab === 'status' ? 'active' : ''} onClick={() => setTab('status')}>Status events</button></div>
+    {tab === 'outbox' && <><div className="filter-bar"><select aria-label="Exchange record type" value={typeFilter} onChange={(event) => setTypeFilter(event.target.value)}><option value="all">All record types</option><option value="quote">Quotes</option><option value="claim">Claims</option></select><select aria-label="Exchange state" value={stateFilter} onChange={(event) => setStateFilter(event.target.value)}><option value="all">All exchange states</option>{['Blocked', 'Queued', 'Awaiting Acknowledgement', 'Acknowledged', 'Failed', 'Reconciliation Required'].map((state) => <option key={state}>{state}</option>)}</select><span className="filter-result">{outbox.length} visible</span></div><section className="panel table-panel">{outbox.length === 0 ? <EmptyState icon={RefreshCw} title="No exchange events in this view" body="A durable event is created only when a real quote or FNOL is recorded." /> : <div className="responsive-table"><table><thead><tr><th>Submission</th><th>Record</th><th>Exchange state</th><th>Attempts</th><th>Last movement</th><th>Action</th></tr></thead><tbody>{outbox.map((event: ExchangeOutboxEvent) => <tr key={event.id}><td><strong>{event.submissionId}</strong><small>{event.id} · {event.correlationId}</small></td><td>{event.recordId}<small>{event.recordType} · {event.bookOfBusinessId}</small></td><td><StatusBadge value={event.state} />{event.lastError && <small>{event.lastError}</small>}</td><td>{event.attemptCount}</td><td>{formatDate(event.updatedAt)}</td><td>{isAdmin && event.state !== 'Acknowledged' ? <button className="micro-button" disabled={busy === event.id} onClick={() => requeue(event)}>{busy === event.id ? 'Requeueing…' : 'Requeue'}</button> : <span className="muted">No action</span>}</td></tr>)}</tbody></table></div>}</section></>}
+    {tab === 'email' && <section className="panel table-panel">{overview.emailIntake.length === 0 ? <EmptyState icon={Mail} title="No email intake metadata" body="Only authenticated neutral email-intake metadata appears here; message bodies are not accepted." /> : <div className="responsive-table"><table><thead><tr><th>Message</th><th>Subject metadata</th><th>Match</th><th>Correlation</th><th>Received</th></tr></thead><tbody>{overview.emailIntake.map((event: EmailIntakeRecord) => <tr key={event.id}><td><strong>{event.messageId}</strong><small>{event.senderDisplay || 'Sender not supplied'}</small></td><td>{event.subject}</td><td><StatusBadge value={event.state} /><small>{event.linkedRecordId || 'Reconciliation required'}</small></td><td>{event.correlationId}</td><td>{formatDate(event.receivedAt)}</td></tr>)}</tbody></table></div>}</section>}
+    {tab === 'status' && <section className="panel table-panel">{overview.statusEvents.length === 0 ? <EmptyState icon={Activity} title="No inbound status events" body="Broker-safe status updates appear after an acknowledged submission receives a sequenced connector event." /> : <div className="responsive-table"><table><thead><tr><th>Record</th><th>Status</th><th>Sequence</th><th>Disposition</th><th>Received</th></tr></thead><tbody>{overview.statusEvents.map((event) => <tr key={event.id}><td><strong>{event.recordId}</strong><small>{event.correlationId}</small></td><td>{event.status}</td><td>{event.sequence}</td><td><StatusBadge value={event.disposition} /></td><td>{formatDate(event.receivedAt)}</td></tr>)}</tbody></table></div>}</section>}
+  </div>;
 }
 
-function AdminScreen({ workspace, user, refresh }: any) { return <BrokerageAdminScreen workspace={workspace} user={user} refresh={refresh} />; }
+function BrokerageAdminScreen({ workspace, refresh }: any) {
+  const [tab, setTab] = useState("Branding");
+  const [branding, setBranding] = useState(workspace.branding);
+  const [message, setMessage] = useState("");
+  const [inviteForm, setInviteForm] = useState({
+    name: "",
+    email: "",
+    role: "Senior Commercial Broker",
+    assignedBooks: [] as string[],
+  });
+  const [inviteResult, setInviteResult] = useState<any>();
+  const [newBookName, setNewBookName] = useState("");
+  const [bookAssignments, setBookAssignments] = useState<
+    Record<string, string>
+  >({});
+  const [portEdits, setPortEdits] = useState<Record<string, any>>({});
+  const [exceptionForm, setExceptionForm] = useState({
+    portId: workspace.ports[0]?.id || "",
+    summary: "",
+  });
+  const [exceptionMessage, setExceptionMessage] = useState("");
+  useEffect(() => {
+    setBranding(workspace.branding);
+    setPortEdits(
+      Object.fromEntries(
+        workspace.ports.map((port: NeutralIntegrationPort) => [
+          port.id,
+          {
+            owner: port.owner || "",
+            environment: port.environment || "Not selected",
+            metadataState: port.metadataState || "Unconfigured",
+            supportContact: port.supportContact || "",
+          },
+        ]),
+      ),
+    );
+    if (!exceptionForm.portId && workspace.ports[0])
+      setExceptionForm((current) => ({
+        ...current,
+        portId: workspace.ports[0].id,
+      }));
+  }, [workspace.branding, workspace.ports]);
+  const saveBranding = async () => {
+    try {
+      const result = await api.updateBranding(branding);
+      setBranding(result.branding);
+      setMessage("Branding saved on the server.");
+      await refresh();
+    } catch (err: any) {
+      setMessage(err.message || "Branding save failed.");
+    }
+  };
+  const invite = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setMessage("");
+    try {
+      const result = await api.inviteStaff(inviteForm);
+      setInviteResult(result);
+      setInviteForm({
+        name: "",
+        email: "",
+        role: "Senior Commercial Broker",
+        assignedBooks: [],
+      });
+      await refresh();
+    } catch (err: any) {
+      setMessage(err.message || "Invitation was rejected by the server.");
+    }
+  };
+  const updateStatus = async (
+    member: StaffMember,
+    status: StaffMember["status"],
+  ) => {
+    try {
+      await api.updateStaffStatus(member.id, status);
+      setMessage(`Status for ${member.name} confirmed by the server.`);
+      await refresh();
+    } catch (err: any) {
+      setMessage(err.message || "Staff status update failed.");
+    }
+  };
+  const createBook = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!newBookName.trim()) return;
+    try {
+      await api.createBook(newBookName.trim());
+      setNewBookName("");
+      setMessage("Book of business created on the server.");
+      await refresh();
+    } catch (err: any) {
+      setMessage(err.message || "Book creation failed.");
+    }
+  };
+  const assignBook = async (book: BookOfBusiness) => {
+    const staffId = bookAssignments[book.id];
+    if (!staffId) return;
+    try {
+      await api.assignBook(book.id, staffId);
+      setMessage("Book assignment confirmed by the server.");
+      await refresh();
+    } catch (err: any) {
+      setMessage(err.message || "Book assignment failed.");
+    }
+  };
+  const savePort = async (port: NeutralIntegrationPort) => {
+    try {
+      await api.updatePortMetadata(port.id, portEdits[port.id]);
+      setMessage(
+        "Connector metadata saved. Port remains Integration Not Configured.",
+      );
+      await refresh();
+    } catch (err: any) {
+      setMessage(err.message || "Connector metadata update failed.");
+    }
+  };
+  const setPortConnection = async (
+    port: NeutralIntegrationPort,
+    enabled: boolean,
+  ) => {
+    try {
+      await api.updatePortConnection(port.id, enabled);
+      setMessage(
+        `${port.name} ${enabled ? "enabled" : "disabled"}. Acknowledgement is still required before any submission is shown as delivered.`,
+      );
+      await refresh();
+    } catch (err: any) {
+      setMessage(
+        err.message || "Connector connection state could not be changed.",
+      );
+    }
+  };
+  const queueException = async (event: React.FormEvent) => {
+    event.preventDefault();
+    try {
+      await api.createIntegrationException(exceptionForm);
+      setExceptionForm((current) => ({ ...current, summary: "" }));
+      setExceptionMessage(
+        "Exception queued on the server. No external message was delivered.",
+      );
+      await refresh();
+    } catch (err: any) {
+      setExceptionMessage(err.message || "Exception could not be queued.");
+    }
+  };
+  return (
+    <div className="content-stack">
+      <PageHeader
+        eyebrow="Administration"
+        title="Brokerage Administration"
+        description="Server-confirmed membership, books and neutral connector metadata for this brokerage workspace."
+      />
+      <div className="tab-bar">
+        {[
+          "Branding",
+          "Staff",
+          "Books of business",
+          "SLA preferences",
+          "Integrations",
+        ].map((item) => (
+          <button
+            className={tab === item ? "active" : ""}
+            key={item}
+            onClick={() => setTab(item)}
+          >
+            {item}
+          </button>
+        ))}
+      </div>
+      {message && <InlineNotice message={message} />}
+      {tab === "Branding" && (
+        <section className="panel admin-grid">
+          <div className="stack-form">
+            <label>
+              Brokerage name
+              <input
+                value={branding.brokerageName}
+                onChange={(e) =>
+                  setBranding({ ...branding, brokerageName: e.target.value })
+                }
+              />
+            </label>
+            <label>
+              Logo URL
+              <input
+                value={branding.logoUrl}
+                onChange={(e) =>
+                  setBranding({ ...branding, logoUrl: e.target.value })
+                }
+              />
+            </label>
+            <div className="two-col">
+              <label>
+                Primary colour
+                <input
+                  type="color"
+                  value={branding.primaryColor}
+                  onChange={(e) =>
+                    setBranding({ ...branding, primaryColor: e.target.value })
+                  }
+                />
+              </label>
+              <label>
+                Accent colour
+                <input
+                  type="color"
+                  value={branding.accentColor}
+                  onChange={(e) =>
+                    setBranding({ ...branding, accentColor: e.target.value })
+                  }
+                />
+              </label>
+            </div>
+            <label>
+              Co-branding text
+              <input
+                value={branding.coBrandingText}
+                onChange={(e) =>
+                  setBranding({ ...branding, coBrandingText: e.target.value })
+                }
+              />
+            </label>
+            <Button onClick={saveBranding}>
+              <Check size={16} /> Save branding
+            </Button>
+          </div>
+          <div
+            className="branding-preview"
+            style={
+              {
+                "--preview-primary": branding.primaryColor,
+                "--preview-accent": branding.accentColor,
+              } as React.CSSProperties
+            }
+          >
+            <p className="eyebrow">Live preview</p>
+            <div className="preview-brand">
+              <span className="brand-mark small">BP</span>
+              <strong>{branding.brokerageName || "Brokerage workspace"}</strong>
+            </div>
+            <div className="preview-card">
+              <span style={{ background: branding.accentColor }} />
+              <div>
+                <strong>BrokerPro workspace</strong>
+                <small>{branding.coBrandingText}</small>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+      {tab === "Staff" && (
+        <div className="admin-stack">
+          <section className="panel">
+            <div className="panel-heading">
+              <div>
+                <p className="eyebrow">Membership</p>
+                <h2>Staff status</h2>
+              </div>
+              <UserPlus size={20} />
+            </div>
+            <div className="responsive-table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Staff</th>
+                    <th>Status</th>
+                    <th>Role</th>
+                    <th>Assigned books</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {workspace.staff.map((member: StaffMember) => (
+                    <tr key={member.id}>
+                      <td>
+                        <strong>{member.name}</strong>
+                        <small>{member.email}</small>
+                      </td>
+                      <td>
+                        <select
+                          aria-label={`Status for ${member.name}`}
+                          value={member.status}
+                          onChange={(event) =>
+                            updateStatus(
+                              member,
+                              event.target.value as StaffMember["status"],
+                            )
+                          }
+                        >
+                          <option>Active</option>
+                          <option>Invited</option>
+                          <option>Suspended</option>
+                        </select>
+                      </td>
+                      <td>{member.role}</td>
+                      <td>
+                        {member.assignedBooks.join(", ") || "None assigned"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+          <section className="panel">
+            <div className="panel-heading">
+              <div>
+                <p className="eyebrow">Invitation</p>
+                <h2>Invite staff member</h2>
+              </div>
+              <Mail size={20} />
+            </div>
+            <form className="stack-form" onSubmit={invite}>
+              <div className="two-col">
+                <label>
+                  Name
+                  <input
+                    required
+                    value={inviteForm.name}
+                    onChange={(e) =>
+                      setInviteForm({ ...inviteForm, name: e.target.value })
+                    }
+                  />
+                </label>
+                <label>
+                  Email
+                  <input
+                    required
+                    type="email"
+                    value={inviteForm.email}
+                    onChange={(e) =>
+                      setInviteForm({ ...inviteForm, email: e.target.value })
+                    }
+                  />
+                </label>
+              </div>
+              <label>
+                Role
+                <select
+                  value={inviteForm.role}
+                  onChange={(e) =>
+                    setInviteForm({ ...inviteForm, role: e.target.value })
+                  }
+                >
+                  <option>Senior Commercial Broker</option>
+                  <option>Claims Liaison</option>
+                  <option>Brokerage Administrator (HRS)</option>
+                  <option>Auditor / Read-Only</option>
+                </select>
+              </label>
+              <label>
+                Initial books
+                <select
+                  multiple
+                  value={inviteForm.assignedBooks}
+                  onChange={(e) =>
+                    setInviteForm({
+                      ...inviteForm,
+                      assignedBooks: Array.from(e.target.selectedOptions).map(
+                        (option: HTMLOptionElement) => option.value,
+                      ),
+                    })
+                  }
+                >
+                  {workspace.books.map((book: BookOfBusiness) => (
+                    <option key={book.id} value={book.id}>
+                      {book.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <Button type="submit">Create invitation</Button>
+            </form>
+            {inviteResult && (
+              <div className="token-reveal">
+                <InlineNotice message="Invitation created. Copy the token now; it is not returned again." />
+                <label>
+                  Invitation token
+                  <input
+                    readOnly
+                    value={inviteResult.inviteToken}
+                    onFocus={(e) => e.currentTarget.select()}
+                  />
+                </label>
+                <Button
+                  variant="secondary"
+                  onClick={() =>
+                    navigator.clipboard?.writeText(inviteResult.inviteToken)
+                  }
+                >
+                  Copy token
+                </Button>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+      {tab === "Books of business" && (
+        <div className="admin-stack">
+          <section className="panel">
+            <div className="panel-heading">
+              <div>
+                <p className="eyebrow">Portfolio structure</p>
+                <h2>Books of business</h2>
+              </div>
+              <BriefcaseBusiness size={20} />
+            </div>
+            <form className="inline-form" onSubmit={createBook}>
+              <input
+                aria-label="New book name"
+                placeholder="New book name"
+                value={newBookName}
+                onChange={(e) => setNewBookName(e.target.value)}
+              />
+              <Button type="submit">
+                <Plus size={16} /> Create book
+              </Button>
+            </form>
+            <div className="responsive-table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Book</th>
+                    <th>Assigned staff</th>
+                    <th>Records</th>
+                    <th>Confirm assignment</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {workspace.books.map((book: BookOfBusiness) => (
+                    <tr key={book.id}>
+                      <td>
+                        <strong>{book.name}</strong>
+                        <small>{book.id}</small>
+                      </td>
+                      <td>
+                        {workspace.staff
+                          .filter((member: StaffMember) =>
+                            member.assignedBooks.includes(book.id),
+                          )
+                          .map((member: StaffMember) => member.name)
+                          .join(", ") || "Unassigned"}
+                      </td>
+                      <td>
+                        {
+                          workspace.clients.filter(
+                            (item: Client) => item.bookOfBusinessId === book.id,
+                          ).length
+                        }{" "}
+                        clients ·{" "}
+                        {
+                          workspace.quotes.filter(
+                            (item: Quote) => item.bookOfBusinessId === book.id,
+                          ).length
+                        }{" "}
+                        quotes ·{" "}
+                        {
+                          workspace.claims.filter(
+                            (item: Claim) => item.bookOfBusinessId === book.id,
+                          ).length
+                        }{" "}
+                        claims
+                      </td>
+                      <td>
+                        <select
+                          aria-label={`Assign ${book.name}`}
+                          value={bookAssignments[book.id] || ""}
+                          onChange={(e) =>
+                            setBookAssignments({
+                              ...bookAssignments,
+                              [book.id]: e.target.value,
+                            })
+                          }
+                        >
+                          <option value="">Select staff</option>
+                          {workspace.staff
+                            .filter(
+                              (member: StaffMember) =>
+                                member.status !== "Suspended",
+                            )
+                            .map((member: StaffMember) => (
+                              <option key={member.id} value={member.id}>
+                                {member.name}
+                              </option>
+                            ))}
+                        </select>
+                        <button
+                          className="micro-button"
+                          disabled={!bookAssignments[book.id]}
+                          onClick={() => assignBook(book)}
+                        >
+                          Confirm
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      )}
+      {tab === "SLA preferences" && (
+        <SlaPanel preferences={workspace.sla} refresh={refresh} />
+      )}
+      {tab === "Integrations" && (
+        <div className="admin-stack">
+          <section className="panel">
+            <div className="panel-heading">
+              <div>
+                <p className="eyebrow">Neutral ports</p>
+                <h2>Connector metadata</h2>
+              </div>
+              <StatusBadge value={workspace.ports.some((port: NeutralIntegrationPort) => port.connectionState === "Enabled") ? "Configured" : "Integration Not Configured"} />
+            </div>
+            <p className="callout">
+              <Info size={16} /> Phase 4 endpoints remain disabled until
+              metadata is complete, a server-side connector credential exists
+              and an administrator explicitly enables a supported port. No
+              payment operation is available.
+            </p>
+            <div className="integration-metadata-list">
+              {workspace.ports.map((port: NeutralIntegrationPort) => (
+                <div className="integration-metadata-row" key={port.id}>
+                  <div>
+                    <strong>{port.name}</strong>
+                    <small>{port.responsibility}</small>
+                    <StatusBadge value={port.status} />
+                  </div>
+                  <div className="integration-metadata-form">
+                    <input
+                      aria-label={`Owner for ${port.name}`}
+                      placeholder="Owner"
+                      value={portEdits[port.id]?.owner || ""}
+                      onChange={(e) =>
+                        setPortEdits({
+                          ...portEdits,
+                          [port.id]: {
+                            ...portEdits[port.id],
+                            owner: e.target.value,
+                          },
+                        })
+                      }
+                    />
+                    <select
+                      aria-label={`Environment for ${port.name}`}
+                      value={portEdits[port.id]?.environment || "Not selected"}
+                      onChange={(e) =>
+                        setPortEdits({
+                          ...portEdits,
+                          [port.id]: {
+                            ...portEdits[port.id],
+                            environment: e.target.value,
+                          },
+                        })
+                      }
+                    >
+                      <option>Not selected</option>
+                      <option>Sandbox</option>
+                      <option>Pilot</option>
+                      <option>Production</option>
+                    </select>
+                    <select
+                      aria-label={`Metadata state for ${port.name}`}
+                      value={
+                        portEdits[port.id]?.metadataState || "Unconfigured"
+                      }
+                      onChange={(e) =>
+                        setPortEdits({
+                          ...portEdits,
+                          [port.id]: {
+                            ...portEdits[port.id],
+                            metadataState: e.target.value,
+                          },
+                        })
+                      }
+                    >
+                      <option>Unconfigured</option>
+                      <option>Standby</option>
+                      <option>Exception</option>
+                    </select>
+                    <input
+                      aria-label={`Support contact for ${port.name}`}
+                      placeholder="Support contact"
+                      value={portEdits[port.id]?.supportContact || ""}
+                      onChange={(e) =>
+                        setPortEdits({
+                          ...portEdits,
+                          [port.id]: {
+                            ...portEdits[port.id],
+                            supportContact: e.target.value,
+                          },
+                        })
+                      }
+                    />
+                    <Button variant="secondary" onClick={() => savePort(port)}>
+                      Save metadata
+                    </Button>
+                    {["PORT-01", "PORT-02", "PORT-04", "PORT-06"].includes(port.id) && (
+                      <Button
+                        variant={port.connectionState === "Enabled" ? "quiet" : "secondary"}
+                        onClick={() => setPortConnection(port, port.connectionState !== "Enabled")}
+                      >
+                        {port.connectionState === "Enabled" ? "Disable endpoint" : "Enable endpoint"}
+                      </Button>
+                    )}
+                    <small>
+                      Last checked:{" "}
+                      {port.lastCheckedAt
+                        ? formatDate(port.lastCheckedAt)
+                        : "Not checked"}
+                    </small>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+          <section className="panel">
+            <div className="panel-heading">
+              <div>
+                <p className="eyebrow">Exception queue</p>
+                <h2>Integration exceptions</h2>
+              </div>
+              <ClipboardList size={20} />
+            </div>
+            {exceptionMessage && <InlineNotice message={exceptionMessage} />}
+            <form className="inline-form" onSubmit={queueException}>
+              <select
+                aria-label="Exception port"
+                value={exceptionForm.portId}
+                onChange={(e) =>
+                  setExceptionForm({ ...exceptionForm, portId: e.target.value })
+                }
+              >
+                {workspace.ports.map((port: NeutralIntegrationPort) => (
+                  <option key={port.id} value={port.id}>
+                    {port.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                required
+                aria-label="Exception summary"
+                placeholder="Exception summary"
+                value={exceptionForm.summary}
+                onChange={(e) =>
+                  setExceptionForm({
+                    ...exceptionForm,
+                    summary: e.target.value,
+                  })
+                }
+              />
+              <Button type="submit">Queue exception</Button>
+            </form>
+            {workspace.integrationExceptions.length === 0 ? (
+              <EmptyState
+                icon={CheckCircle2}
+                title="No integration exceptions"
+                body="Exceptions will remain local and carry a correlation reference."
+              />
+            ) : (
+              <div className="responsive-table">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Exception</th>
+                      <th>Port</th>
+                      <th>Correlation</th>
+                      <th>State</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {workspace.integrationExceptions.map(
+                      (item: IntegrationException) => (
+                        <tr key={item.id}>
+                          <td>
+                            <strong>{item.id}</strong>
+                            <small>{item.summary}</small>
+                          </td>
+                          <td>
+                            {workspace.ports.find(
+                              (port: NeutralIntegrationPort) =>
+                                port.id === item.portId,
+                            )?.name || item.portId}
+                          </td>
+                          <td>{item.correlationId}</td>
+                          <td>
+                            <select
+                              aria-label={`State for ${item.id}`}
+                              value={item.state}
+                              onChange={async (e) => {
+                                try {
+                                  await api.updateIntegrationExceptionState(
+                                    item.id,
+                                    e.target
+                                      .value as IntegrationException["state"],
+                                  );
+                                  await refresh();
+                                } catch (err: any) {
+                                  setExceptionMessage(err.message);
+                                }
+                              }}
+                            >
+                              <option>Open</option>
+                              <option>Acknowledged</option>
+                              <option>Resolved</option>
+                            </select>
+                          </td>
+                        </tr>
+                      ),
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AdminScreen({ workspace, user, refresh }: any) {
+  return (
+    <BrokerageAdminScreen workspace={workspace} user={user} refresh={refresh} />
+  );
+}
 
 function SaveIcon() { return <Check size={16} />; }
 function SlaPanel({ preferences, refresh }: any) { const [form, setForm] = useState(preferences); const [message, setMessage] = useState('Local-only settings are persisted by the prototype server.'); const save = async () => { try { await api.updateSlaPreferences(form); setMessage('SLA preferences saved on the server.'); await refresh(); } catch (err: any) { setMessage(err.message); } }; return <section className="panel stack-form"><p className="callout"><Info size={16} /> {message}</p><div className="two-col"><label>Urgent threshold (hours)<input type="number" min="0" value={form.urgentThresholdHours} onChange={(e) => setForm({ ...form, urgentThresholdHours: Number(e.target.value) })} /></label><label>Overdue threshold (hours)<input type="number" min="0" value={form.overdueThresholdHours} onChange={(e) => setForm({ ...form, overdueThresholdHours: Number(e.target.value) })} /></label><label>Renewal warning window (days)<input type="number" min="0" value={form.renewalWarningDays} onChange={(e) => setForm({ ...form, renewalWarningDays: Number(e.target.value) })} /></label><label>Dashboard priority ordering<select value={form.dashboardPriorityOrdering} onChange={(e) => setForm({ ...form, dashboardPriorityOrdering: e.target.value })}><option value="urgent-first">Urgent first</option><option value="date-first">Date first</option></select></label></div><Button onClick={save}><Check size={16} /> Save preferences</Button></section>; }

@@ -17,7 +17,7 @@ import {
   CommunicationDraft,
   ActivityEvent,
   SLAPreferences
-  , BrokerageWorkspaceRecord, PlatformActivityEntry, PlatformUser, ProvisioningReceipt, IntegrationException
+  , BrokerageWorkspaceRecord, PlatformActivityEntry, PlatformUser, ProvisioningReceipt, IntegrationException, ExchangeOutboxEvent, ExchangeAcknowledgement, ExchangeStatusEvent, EmailIntakeRecord
 } from '../types.js';
 import { AuditLogEntry } from './types.js';
 import { 
@@ -53,6 +53,10 @@ export interface DatabaseSchema {
   platformActivity: PlatformActivityEntry[];
   provisioningReceipts: ProvisioningReceipt[];
   integrationExceptions: IntegrationException[];
+  exchangeOutbox: ExchangeOutboxEvent[];
+  exchangeAcknowledgements: ExchangeAcknowledgement[];
+  exchangeStatusEvents: ExchangeStatusEvent[];
+  emailIntakeRecords: EmailIntakeRecord[];
 }
 
 const DATA_DIR =
@@ -91,6 +95,10 @@ function getDefaultData(): DatabaseSchema {
     platformActivity: [],
     provisioningReceipts: [],
     integrationExceptions: [],
+    exchangeOutbox: [],
+    exchangeAcknowledgements: [],
+    exchangeStatusEvents: [],
+    emailIntakeRecords: [],
   };
 }
 
@@ -115,6 +123,10 @@ class DatabaseService {
           platformActivity: loaded.platformActivity || defaults.platformActivity,
           provisioningReceipts: loaded.provisioningReceipts || defaults.provisioningReceipts,
           integrationExceptions: loaded.integrationExceptions || defaults.integrationExceptions,
+          exchangeOutbox: loaded.exchangeOutbox || defaults.exchangeOutbox,
+          exchangeAcknowledgements: loaded.exchangeAcknowledgements || defaults.exchangeAcknowledgements,
+          exchangeStatusEvents: loaded.exchangeStatusEvents || defaults.exchangeStatusEvents,
+          emailIntakeRecords: loaded.emailIntakeRecords || defaults.emailIntakeRecords,
         };
       }
     } catch (err) {

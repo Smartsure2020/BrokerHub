@@ -13,6 +13,14 @@ async function startServer() {
     res.json({ status: 'ok' });
   });
 
+  app.get('/api/version', (_req, res) => {
+    res.json({
+      application: 'BrokerPro SA',
+      phase: '4',
+      commit: process.env.APP_COMMIT_SHA || process.env.RAILWAY_GIT_COMMIT_SHA || 'development',
+    });
+  });
+
   // API routes FIRST
   app.use('/api', apiRouter);
 

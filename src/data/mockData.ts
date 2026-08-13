@@ -73,11 +73,11 @@ export const INITIAL_STAFF_MEMBERS: StaffMember[] = [
 ];
 
 export const INITIAL_NEUTRAL_PORTS: NeutralIntegrationPort[] = [
-  { id: 'PORT-01', name: 'Quote Submission Port', responsibility: 'Records quote submissions for later processing handoff', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured' },
-  { id: 'PORT-02', name: 'Claim Submission Port', responsibility: 'Records FNOL and evidence intake for later processing handoff', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured' },
-  { id: 'PORT-03', name: 'Policy Status Feed Port', responsibility: 'Receives read-only policy status updates', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured' },
-  { id: 'PORT-04', name: 'Status Update Feed Port', responsibility: 'Receives broker-safe record status updates', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured' },
-  { id: 'PORT-05', name: 'Document Handoff Port', responsibility: 'Provides neutral document handoff metadata', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured' },
-  { id: 'PORT-06', name: 'Email Intake Port', responsibility: 'Receives email intake metadata', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured' },
-  { id: 'PORT-07', name: 'Notification Delivery Port', responsibility: 'Delivers notifications outside BrokerPro', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured' },
+  { id: 'PORT-01', name: 'Quote Submission Port', responsibility: 'Records quote submissions for later processing handoff', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured', connectionState: 'Disabled' },
+  { id: 'PORT-02', name: 'Claim Submission Port', responsibility: 'Records FNOL and evidence intake for later processing handoff', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured', connectionState: 'Disabled' },
+  { id: 'PORT-03', name: 'Policy Status Feed Port', responsibility: 'Receives read-only policy status updates', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured', connectionState: 'Disabled' },
+  { id: 'PORT-04', name: 'Status Update Feed Port', responsibility: 'Receives broker-safe record status updates', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured', connectionState: 'Disabled' },
+  { id: 'PORT-05', name: 'Document Handoff Port', responsibility: 'Provides neutral document handoff metadata', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured', connectionState: 'Disabled' },
+  { id: 'PORT-06', name: 'Email Intake Port', responsibility: 'Receives email intake metadata', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured', connectionState: 'Disabled' },
+  { id: 'PORT-07', name: 'Notification Delivery Port', responsibility: 'Delivers notifications outside BrokerPro', status: 'Integration Not Configured', lastHealthCheck: '', environment: 'Not selected', metadataState: 'Unconfigured', connectionState: 'Disabled' },
 ];

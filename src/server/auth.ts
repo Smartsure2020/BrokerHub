@@ -57,6 +57,7 @@ export function tenantAndAuthMiddleware(req: AuthenticatedRequest, res: Response
   const isPublicRoute =
     req.path === '/auth/login' ||
     req.path === '/auth/accept-invite' ||
+    req.path.startsWith('/exchange/connector/') ||
     (req.path.startsWith('/documents/') && req.path.endsWith('/download'));
 
   if (isPublicRoute) {

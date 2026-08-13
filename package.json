@@ -12,7 +12,7 @@
     "start": "node dist/server.cjs",
     "clean": "rm -rf dist server.cjs",
     "lint": "tsc --noEmit",
-    "test": "tsx scripts/test-gates.ts"
+    "test": "node --import tsx scripts/test-gates.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
