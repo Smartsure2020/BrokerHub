@@ -1,6 +1,6 @@
 # BrokerPro SA
 
-BrokerPro SA is a standalone, white-labelled external broker workspace prototype for South African insurance brokerages. It provides local workflows for clients, policies, quotes, FNOL claims, documents, actions, communication drafts and notifications, a separate platform control centre, and a neutral submission exchange with reconciliation controls.
+BrokerPro SA is a standalone, white-labelled external broker workspace prototype for South African insurance brokerages. It provides local workflows for clients, policies, quotes, FNOL claims, documents, actions, communication drafts and notifications, a separate platform control centre, a neutral submission exchange with reconciliation controls, and a Phase 5 controlled-pilot security foundation.
 
 This is an internal functional prototype. It uses synthetic or empty data only. It is not production-ready, POPIA-certified, or suitable for real broker or policyholder data.
 
@@ -13,14 +13,21 @@ npm install
 npm run dev
 ```
 
+Configure these values before starting a fresh environment:
+
+```text
+BROKERPRO_PLATFORM_PASSWORD=<long unique secret>
+BROKERPRO_BOOTSTRAP_ADMIN_PASSWORD=<long unique initial administrator password>
+```
+
 Open the local URL printed by the server. No external API key is required.
 
 Prototype accounts:
 
-- Brokerage administrator: `STF-01` / `BrokerPro2026!`
+- Brokerage administrator: `STF-01` / the value configured in `BROKERPRO_BOOTSTRAP_ADMIN_PASSWORD` on first sign-in
 - Platform operator: `platform@brokerpro.local` / the value configured in `BROKERPRO_PLATFORM_PASSWORD`
 
-Set `BROKERPRO_PLATFORM_PASSWORD` in the local environment or Railway service variables before using the platform control centre. There is no platform-password fallback. If the variable is absent, platform-superuser sign-in is denied.
+Set both credentials through local environment variables or Railway secrets. There are no repository password fallbacks. The first successful STF-01 sign-in stores only a scrypt password hash. Existing prototype plaintext credentials are migrated to hashes when the database is loaded.
 
 ## Validate the project
 
@@ -30,7 +37,18 @@ npm test
 npm run build
 ```
 
-The 29-gate test suite covers the Phase 2 workflows, Phase 3 control plane and Phase 4 durable outbox, fail-closed activation, connector authentication, immutable receipts, idempotent acknowledgements, sequenced status updates, email-intake reconciliation, book scoping and overdue handoff recovery.
+The 36-gate test suite covers the Phase 2 workflows, Phase 3 control plane, Phase 4 durable exchange and Phase 5 controlled-pilot controls: hashed credentials, expiring one-time invitations, HttpOnly sessions, CSRF checks, membership revocation, throttling, security headers, readiness, correlation IDs, fail-closed repository loading and notification/communication book scoping.
+
+## Phase 5 controlled-pilot controls
+
+- Browser sessions use an eight-hour `HttpOnly`, `SameSite=Strict` cookie. Bearer tokens and browser local storage are not used for brokerage or platform sessions.
+- State-changing authenticated requests require a session-bound CSRF proof.
+- Passwords are stored as salted scrypt hashes. Raw invitation secrets are revealed once; only a SHA-256 hash and 72-hour expiry are persisted.
+- A corrupt persisted repository aborts startup instead of silently replacing operational state with defaults.
+- Repeated login and invitation failures are throttled with a bounded retry window.
+- API responses are non-cacheable and carry correlation, clickjacking, MIME-sniffing, permissions and referrer protections. Production responses also receive HSTS and a restrictive content security policy.
+- `GET /api/readiness` verifies writable persistence plus required platform and brokerage administrator credentials. `GET /api/health` remains a liveness check.
+- Notifications and communication updates are enforced against server-confirmed book assignments.
 
 ## Product boundaries
 
@@ -47,19 +65,22 @@ The 29-gate test suite covers the Phase 2 workflows, Phase 3 control plane and P
 - Policy, document handoff, notification delivery and payment operations remain unconfigured.
 - Platform onboarding creates a brokerage registry record and an immutable provisioning receipt. It does not create operational dummy data or imply DNS, email, identity or processing activation.
 
-## Credential handling and deferred security
+## Credential handling and remaining security boundaries
 
-Do not commit real passwords, invitation tokens, connector keys, customer data, policy data or secrets. Set `BROKERPRO_PLATFORM_PASSWORD` and, only when a connector is ready, `BROKERPRO_CONNECTOR_KEY` through a secret manager or Railway environment variables. Prototype session tokens currently use browser local storage, and seeded brokerage passwords are intentionally synthetic. Production identity provider, password reset, password hashing, POPIA controls, production-grade multi-tenant isolation, key rotation, rate limiting and secure session storage remain deferred.
+Do not commit real passwords, invitation tokens, connector keys, customer data, policy data or secrets. Set `BROKERPRO_PLATFORM_PASSWORD`, `BROKERPRO_BOOTSTRAP_ADMIN_PASSWORD` and, only when a connector is ready, `BROKERPRO_CONNECTOR_KEY` through Railway secrets or another secret manager.
+
+Phase 5 reduces prototype risk but does not make BrokerPro production-secure or suitable for real data. The file-backed repository and in-memory session registry remain single-instance constraints. A managed database, managed identity/password recovery, secret rotation, malware scanning, backup/restore verification, POPIA governance and production-grade multi-tenant isolation remain required before a real-data pilot.
 
 ## Architecture
 
 - React and Vite provide the browser application.
 - Express provides the server-backed prototype API.
-- `src/server/db.json` is local persistence for this prototype.
+- `src/server/db.json` is atomic local persistence for this single-instance prototype. Use `BROKERPRO_DATA_DIR` for a Railway volume.
+- `src/server/app.ts` owns security headers, liveness/readiness endpoints, correlation IDs and shared Express construction.
 - `src/App.tsx` contains the brokerage workspace, durable URL state, platform control centre and exchange reconciliation workspace.
 - `src/server/routes/apiRouter.ts` contains brokerage, platform control-plane and neutral exchange routes.
 - `scripts/test-gates.ts` contains isolated HTTP workflow tests.
 
-`GET /api/version` reports Phase 4 and the release commit when `APP_COMMIT_SHA` or `RAILWAY_GIT_COMMIT_SHA` is available.
+`GET /api/version` reports Phase 5 and the release commit when `APP_COMMIT_SHA` or `RAILWAY_GIT_COMMIT_SHA` is available.
 
-Phase 4 remains an internal functional prototype. No connector is enabled by repository defaults. Do not represent it as production-secure, POPIA-compliant or ready for real broker or policyholder data.
+Phase 5 remains an internal controlled-pilot prototype. No connector is enabled by repository defaults. Do not represent it as production-secure, POPIA-compliant or ready for real broker or policyholder data.

@@ -14,50 +14,24 @@ import {
   , PlatformUser, BrokerageWorkspaceRecord, PlatformActivityEntry, ProvisioningReceipt, IntegrationException, ExchangeOverview
 } from '../types';
 
-let activeUserId = localStorage.getItem('brokerpro_user_id') || '';
-let activeAuthToken = localStorage.getItem('brokerpro_token') || '';
-let activeTenantId = 'hrs-insurance';
-
-export function setActiveUserId(userId: string) {
-  activeUserId = userId;
-  localStorage.setItem('brokerpro_user_id', userId);
-}
-
-export function setAuthToken(token: string) {
-  activeAuthToken = token;
-  localStorage.setItem('brokerpro_token', token);
-}
-
-export function clearSession() {
-  activeUserId = '';
-  activeAuthToken = '';
-  localStorage.removeItem('brokerpro_user_id');
-  localStorage.removeItem('brokerpro_token');
-}
-
-export function getActiveUserId(): string {
-  return activeUserId;
-}
-
-export function getAuthToken(): string {
-  return activeAuthToken;
-}
-
-export function setActiveTenantId(tenantId: string) {
-  activeTenantId = tenantId;
+function csrfTokenFromCookie(): string {
+  const match = document.cookie.split(';').map((part) => part.trim()).find((part) => part.startsWith('brokerpro_csrf='));
+  return match ? decodeURIComponent(match.slice('brokerpro_csrf='.length)) : '';
 }
 
 async function fetchApi<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase();
+  const csrfToken = !['GET', 'HEAD', 'OPTIONS'].includes(method) ? csrfTokenFromCookie() : '';
   const headers = {
     'Content-Type': 'application/json',
-    ...(activeAuthToken ? { 'Authorization': `Bearer ${activeAuthToken}` } : {}),
-    'x-tenant-id': activeTenantId,
+    ...(csrfToken ? { 'x-csrf-token': csrfToken } : {}),
     ...(options.headers || {}),
   };
 
   const response = await fetch(`/api${endpoint}`, {
     ...options,
     headers,
+    credentials: 'same-origin',
   });
 
   if (!response.ok) {
@@ -72,12 +46,12 @@ async function fetchApi<T>(endpoint: string, options: RequestInit = {}): Promise
 
 export const api = {
   // Auth & Session
-  login: (emailOrUserId: string, password?: string) => fetchApi<{ token: string; user?: StaffMember; platformUser?: PlatformUser; principalType: 'brokerage' | 'platform'; tenantId: string; expiresAt: string; tenantBranding: TenantBranding | null }>('/auth/login', {
+  login: (emailOrUserId: string, password?: string) => fetchApi<{ user?: StaffMember; platformUser?: PlatformUser; principalType: 'brokerage' | 'platform'; tenantId: string; expiresAt: string; tenantBranding: TenantBranding | null }>('/auth/login', {
     method: 'POST',
     body: JSON.stringify({ userId: emailOrUserId, password }),
   }),
   logout: () => fetchApi<{ success: boolean }>('/auth/logout', { method: 'POST' }),
-  acceptInvite: (email: string, inviteToken?: string, password?: string) => fetchApi<{ token: string; user: StaffMember; expiresAt: string }>('/auth/accept-invite', {
+  acceptInvite: (email: string, inviteToken?: string, password?: string) => fetchApi<{ user: StaffMember; expiresAt: string }>('/auth/accept-invite', {
     method: 'POST',
     body: JSON.stringify({ email, inviteToken, password }),
   }),

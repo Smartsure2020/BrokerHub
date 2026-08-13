@@ -20,6 +20,7 @@ import {
   , BrokerageWorkspaceRecord, PlatformActivityEntry, PlatformUser, ProvisioningReceipt, IntegrationException, ExchangeOutboxEvent, ExchangeAcknowledgement, ExchangeStatusEvent, EmailIntakeRecord
 } from '../types.js';
 import { AuditLogEntry } from './types.js';
+import { hashOpaqueToken, hashPassword } from './security/credentials.js';
 import { 
   DEFAULT_TENANT_BRANDING, 
   INITIAL_BOOKS_OF_BUSINESS,
@@ -65,11 +66,42 @@ const DATA_DIR =
 
 const DB_FILE_PATH = path.join(DATA_DIR, 'db.json');
 
+export function migrateLegacyCredentials(data: DatabaseSchema): boolean {
+  const bootstrapPassword = process.env.BROKERPRO_BOOTSTRAP_ADMIN_PASSWORD;
+  let changed = false;
+  data.staff = data.staff.map((member) => {
+    const legacy = member as StaffMember & { password?: string; inviteToken?: string };
+    const next = { ...legacy } as StaffMember & { password?: string; inviteToken?: string };
+    const hasUnversionedCredential = Boolean(legacy.passwordHash) && legacy.credentialVersion !== 1;
+    if (legacy.password || hasUnversionedCredential) {
+      if (legacy.id === 'STF-01' && bootstrapPassword) {
+        next.passwordHash = hashPassword(bootstrapPassword);
+        next.credentialVersion = 1;
+        next.status = 'Active';
+      } else {
+        delete next.passwordHash;
+        delete next.credentialVersion;
+        next.status = 'Suspended';
+      }
+      changed = true;
+    }
+    if (legacy.inviteToken && !legacy.inviteTokenHash) {
+      next.inviteTokenHash = hashOpaqueToken(legacy.inviteToken);
+      next.inviteExpiresAt ||= new Date(Date.now() + 72 * 3600 * 1000).toISOString();
+      changed = true;
+    }
+    if ('password' in next) { delete next.password; changed = true; }
+    if ('inviteToken' in next) { delete next.inviteToken; changed = true; }
+    return next;
+  });
+  return changed;
+}
+
 function getDefaultData(): DatabaseSchema {
   return {
     tenantBranding: { ...DEFAULT_TENANT_BRANDING },
     books: INITIAL_BOOKS_OF_BUSINESS.map((book) => ({ ...book, clientCount: 0, totalSumInsured: 0 })),
-    staff: [...INITIAL_STAFF_MEMBERS],
+    staff: INITIAL_STAFF_MEMBERS.map((member) => ({ ...member, assignedBooks: [...member.assignedBooks] })),
     ports: [...INITIAL_NEUTRAL_PORTS],
     clients: [],
     quotes: [],
@@ -115,7 +147,7 @@ class DatabaseService {
         const fileContent = fs.readFileSync(DB_FILE_PATH, 'utf-8');
         const loaded = JSON.parse(fileContent) as Partial<DatabaseSchema>;
         const defaults = getDefaultData();
-        return {
+        const normalized = {
           ...defaults,
           ...loaded,
           platformUsers: loaded.platformUsers || defaults.platformUsers,
@@ -127,10 +159,13 @@ class DatabaseService {
           exchangeAcknowledgements: loaded.exchangeAcknowledgements || defaults.exchangeAcknowledgements,
           exchangeStatusEvents: loaded.exchangeStatusEvents || defaults.exchangeStatusEvents,
           emailIntakeRecords: loaded.emailIntakeRecords || defaults.emailIntakeRecords,
-        };
+        } as DatabaseSchema;
+        if (migrateLegacyCredentials(normalized)) this.saveData(normalized);
+        return normalized;
       }
     } catch (err) {
-      console.error('Failed to load db.json, initializing fresh data:', err);
+      console.error('Failed to load the BrokerPro repository. Startup aborted to prevent silent data replacement.', err);
+      throw new Error('BrokerPro repository could not be loaded safely.', { cause: err });
     }
     const defaultData = getDefaultData();
     this.saveData(defaultData);
@@ -183,6 +218,18 @@ class DatabaseService {
     this.data.auditLogs.unshift(fullEntry);
     this.saveData();
     return fullEntry;
+  }
+
+  public hasCredentialedBrokerageAdmin(): boolean {
+    return this.data.staff.some((member) =>
+      member.status === 'Active' &&
+      Boolean(member.passwordHash) &&
+      (member.role.includes('Administrator') || member.role.includes('Operations Manager'))
+    );
+  }
+
+  public get dataFilePath(): string {
+    return DB_FILE_PATH;
   }
 
   public resetForTest(): void {

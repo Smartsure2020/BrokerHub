@@ -1,21 +1,38 @@
-import express from 'express';
-import { apiRouter } from '../src/server/routes/apiRouter.js';
-import { db } from '../src/server/db.js';
 import { Server } from 'http';
-import { getMobileNavigationA11yState } from '../src/lib/mobileNavigationA11y.js';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { spawnSync } from 'child_process';
 
+const testDataDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'brokerpro-test-data-'));
+process.env.BROKERPRO_DATA_DIR = testDataDirectory;
 const platformTestPassword = process.env.BROKERPRO_PLATFORM_PASSWORD || `test-platform-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 process.env.BROKERPRO_PLATFORM_PASSWORD = platformTestPassword;
+const brokerageTestPassword = 'Phase5Bootstrap2026!';
+const legacyPrototypePassword = 'BrokerPro2026!';
+process.env.BROKERPRO_BOOTSTRAP_ADMIN_PASSWORD = brokerageTestPassword;
 const connectorTestKey = `test-connector-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 process.env.BROKERPRO_CONNECTOR_KEY = connectorTestKey;
 
+const { db, migrateLegacyCredentials } = await import('../src/server/db.js');
+const { getMobileNavigationA11yState } = await import('../src/lib/mobileNavigationA11y.js');
+const { createBrokerProApp } = await import('../src/server/app.js');
+const { hashPassword } = await import('../src/server/security/credentials.js');
+const { resetAuthLimitersForTest } = await import('../src/server/routes/apiRouter.js');
+
 type TestResult = { name: string; passed: boolean; detail: string };
+type TestSession = { cookie: string; csrfToken: string };
+
+function sessionFrom(response: Response): TestSession {
+  const setCookies: string[] = (response.headers as any).getSetCookie?.() || [response.headers.get('set-cookie') || ''];
+  const cookiePairs = setCookies.flatMap((value) => value.split(/,(?=\s*brokerpro_)/)).map((value) => value.trim().split(';')[0]).filter(Boolean);
+  const csrfPair = cookiePairs.find((value) => value.startsWith('brokerpro_csrf=')) || '';
+  return { cookie: cookiePairs.join('; '), csrfToken: decodeURIComponent(csrfPair.slice('brokerpro_csrf='.length)) };
+}
 
 async function runPhaseTwoTests() {
   const results: TestResult[] = [];
-  const app = express();
-  app.use(express.json({ limit: '8mb' }));
-  app.use('/api', apiRouter);
+  const app = await createBrokerProApp();
   const server: Server = await new Promise((resolve) => {
     const instance = app.listen(0, () => resolve(instance));
   });
@@ -23,13 +40,26 @@ async function runPhaseTwoTests() {
   const baseUrl = `http://127.0.0.1:${port}/api`;
 
   const assert = (condition: boolean, name: string, detail: string) => results.push({ name, passed: condition, detail });
-  const request = async (path: string, init: RequestInit = {}, token?: string) => fetch(`${baseUrl}${path}`, {
+  const request = async (path: string, init: RequestInit = {}, auth?: TestSession | string) => fetch(`${baseUrl}${path}`, {
     ...init,
-    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(init.headers || {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(typeof auth === 'string' ? { Authorization: `Bearer ${auth}` } : {}),
+      ...(typeof auth === 'object' ? { Cookie: auth.cookie, ...(!['GET', 'HEAD', 'OPTIONS'].includes((init.method || 'GET').toUpperCase()) ? { 'x-csrf-token': auth.csrfToken } : {}) } : {}),
+      ...(init.headers || {}),
+    },
   });
 
   try {
     db.resetForTest();
+    resetAuthLimitersForTest();
+
+    db.update((data) => {
+      data.staff = data.staff.map((member) => member.id === 'STF-01'
+        ? { ...member, passwordHash: hashPassword(legacyPrototypePassword) }
+        : { ...member, password: legacyPrototypePassword });
+      migrateLegacyCredentials(data);
+    });
 
     // Regression: QA-001 — closed mobile navigation remained exposed to assistive technology.
     // Found by /qa on 2026-08-13
@@ -39,10 +69,16 @@ async function runPhaseTwoTests() {
     const closedDesktopNavigation = getMobileNavigationA11yState(false, false);
     assert(closedMobileNavigation['aria-hidden'] === 'true' && closedMobileNavigation.inert === true && openMobileNavigation.role === 'dialog' && openMobileNavigation['aria-modal'] === 'true' && closedDesktopNavigation['aria-hidden'] === undefined && closedDesktopNavigation.inert === undefined, 'Closed mobile navigation accessibility', 'Closed mobile navigation is inert and hidden from assistive technology while desktop navigation remains accessible.');
 
-    const loginResponse = await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: 'STF-01', password: 'BrokerPro2026!' }) });
+    const legacyPasswordResponse = await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: 'STF-01', password: legacyPrototypePassword }) });
+    const loginResponse = await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: 'STF-01', password: brokerageTestPassword }) });
+    const token = sessionFrom(loginResponse);
     const login = await loginResponse.json();
-    const token = login.token as string;
-    assert(loginResponse.status === 200 && Boolean(token), 'Prototype authentication flow', `Login returned HTTP ${loginResponse.status} and a session token.`);
+    const loginCookies = (loginResponse.headers as any).getSetCookie?.() || [loginResponse.headers.get('set-cookie') || ''];
+    const migratedStaff = db.get('staff');
+    assert(loginResponse.status === 200 && legacyPasswordResponse.status === 401 && !login.token && Boolean(token.cookie) && Boolean(token.csrfToken) && loginCookies.some((value: string) => value.includes('brokerpro_session=') && value.includes('HttpOnly') && value.includes('SameSite=Strict')) && migratedStaff.find((member) => member.id === 'STF-01')?.credentialVersion === 1 && migratedStaff.find((member) => member.id === 'STF-01')?.status === 'Active' && migratedStaff.filter((member) => member.id !== 'STF-01').every((member) => member.status === 'Suspended' && !member.passwordHash), 'HttpOnly session and rotated bootstrap credential', 'STF-01 authenticated with the configured bootstrap password, the former prototype password failed, legacy demo accounts were suspended and the session was issued only through cookie state.');
+
+    const rejectedCsrf = await request('/tenant/sla-preferences', { method: 'PUT', headers: { 'x-csrf-token': '' }, body: JSON.stringify({ urgentThresholdHours: 12 }) }, token);
+    assert(rejectedCsrf.status === 403, 'CSRF protection for cookie sessions', 'A state-changing cookie-authenticated request without its CSRF proof was rejected.');
 
     const [clients, quotes, claims, documents, actions, policies, notifications] = await Promise.all([
       request('/clients', {}, token).then((response) => response.json()),
@@ -83,8 +119,8 @@ async function runPhaseTwoTests() {
 
     const actionRows = await request('/actions', {}, token).then((response) => response.json());
     const action = actionRows.find((item: any) => item.recordId === claim.id);
-    const reassigned = action ? await request(`/actions/${action.id}/reassign`, { method: 'PATCH', body: JSON.stringify({ owner: 'Sarah van Wyk' }) }, token) : null;
-    assert(Boolean(action) && reassigned?.status === 200 && (await reassigned?.json()).owner === 'Sarah van Wyk', 'Action filtering and confirmed reassignment', 'The FNOL action was returned and reassignment succeeded only after server confirmation.');
+    const reassigned = action ? await request(`/actions/${action.id}/reassign`, { method: 'PATCH', body: JSON.stringify({ owner: 'Johan Meyer' }) }, token) : null;
+    assert(Boolean(action) && reassigned?.status === 200 && (await reassigned?.json()).owner === 'Johan Meyer', 'Action filtering and confirmed reassignment', 'The FNOL action was returned and reassignment succeeded only after server confirmation.');
 
     const uploadFailure = await request('/documents/upload', { method: 'POST', body: JSON.stringify({ name: 'unsupported.exe', linkedRef: quote.id, linkedType: 'quote', bookOfBusinessId: 'BOK-01' }) }, token);
     assert(uploadFailure.status === 400, 'Document upload failure state', 'Unsupported files are rejected and are not added to the document list.');
@@ -107,9 +143,9 @@ async function runPhaseTwoTests() {
     assert(missingPlatformPasswordResponse.status === 401, 'Platform password fails closed', 'Platform-superuser authentication is denied when BROKERPRO_PLATFORM_PASSWORD is absent.');
 
     const platformLoginResponse = await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: 'platform@brokerpro.local', password: platformTestPassword }) });
+    const platformToken = sessionFrom(platformLoginResponse);
     const platformLogin = await platformLoginResponse.json();
-    const platformToken = platformLogin.token as string;
-    assert(platformLoginResponse.status === 200 && platformLogin.principalType === 'platform' && Boolean(platformToken), 'Platform superuser authentication', 'Platform control-centre access uses a separate server principal.');
+    assert(platformLoginResponse.status === 200 && platformLogin.principalType === 'platform' && Boolean(platformToken.cookie), 'Platform superuser authentication', 'Platform control-centre access uses a separate server principal and server-managed session.');
 
     const initialPlatformWorkspaces = await request('/platform/workspaces', {}, platformToken).then((response) => response.json());
     const operationalCountsBeforeOnboarding = { clients: db.get('clients').length, quotes: db.get('quotes').length, claims: db.get('claims').length, documents: db.get('documents').length };
@@ -130,7 +166,18 @@ async function runPhaseTwoTests() {
     const inviteResponse = await request('/staff/invite', { method: 'POST', body: JSON.stringify({ name: 'Invited Phase Three User', email: `invite-${Date.now()}@example.test`, role: 'Senior Commercial Broker', assignedBooks: ['BOK-01'] }) }, token);
     const invite = await inviteResponse.json();
     const staffAfterInvite = await request('/staff', {}, token).then((response) => response.json());
-    assert(inviteResponse.status === 201 && Boolean(invite.inviteToken) && staffAfterInvite.find((member: any) => member.id === invite.id)?.inviteToken === undefined, 'Server-backed staff invitation reveal', 'Invitation state is surfaced and the token is returned only by the creation response.');
+    const invitedAtRest = db.get('staff').find((member) => member.id === invite.id);
+    const acceptedInviteResponse = await request('/auth/accept-invite', { method: 'POST', body: JSON.stringify({ email: invite.email, inviteToken: invite.inviteToken, password: 'FreshPilot2026!' }) });
+    const acceptedInviteSession = sessionFrom(acceptedInviteResponse);
+    const acceptedInvite = await acceptedInviteResponse.json();
+    const inviteReplay = await request('/auth/accept-invite', { method: 'POST', body: JSON.stringify({ email: invite.email, inviteToken: invite.inviteToken, password: 'FreshPilot2026!' }) });
+    assert(inviteResponse.status === 201 && Boolean(invite.inviteToken) && Boolean(invite.inviteExpiresAt) && Boolean(invitedAtRest?.inviteTokenHash) && staffAfterInvite.find((member: any) => member.id === invite.id)?.inviteTokenHash === undefined && acceptedInviteResponse.status === 200 && Boolean(acceptedInviteSession.cookie) && Boolean(acceptedInvite.user) && inviteReplay.status === 403 && Boolean(db.get('staff').find((member) => member.id === invite.id)?.passwordHash), 'One-time expiring invitation credentials', 'The raw invitation secret was revealed once, only its hash and expiry were stored, acceptance set a password hash and token replay was denied.');
+
+    const suspendAcceptedMember = await request(`/staff/${invite.id}/status`, { method: 'PATCH', body: JSON.stringify({ status: 'Suspended' }) }, token);
+    const suspendedSessionAccess = await request('/clients', {}, acceptedInviteSession);
+    const selfSuspension = await request('/staff/STF-01/status', { method: 'PATCH', body: JSON.stringify({ status: 'Suspended' }) }, token);
+    const uncredentialedActivation = await request('/staff/STF-03/status', { method: 'PATCH', body: JSON.stringify({ status: 'Active' }) }, token);
+    assert(suspendAcceptedMember.status === 200 && suspendedSessionAccess.status === 403 && selfSuspension.status === 409 && uncredentialedActivation.status === 409, 'Safe membership lifecycle controls', 'Suspension revoked an existing session immediately, self-suspension was blocked and an account without a credential could not be activated.');
 
     const newBookResponse = await request('/books', { method: 'POST', body: JSON.stringify({ name: `Phase Three Book ${Date.now()}` }) }, token);
     const newBook = await newBookResponse.json();
@@ -189,10 +236,17 @@ async function runPhaseTwoTests() {
     const rejectedEmailBody = await request('/exchange/connector/email-intake', { method: 'POST', body: JSON.stringify({ messageId: 'MSG-PHASE4-003', idempotencyKey: 'EMAIL-IDEMP-003', subject: `Body rejection ${quote.id}`, bodyText: 'This message body must not be stored.' }) }, connectorTestKey);
     assert(matchedEmail.status === 201 && (await matchedEmail.json()).emailIntake.state === 'Matched' && duplicateEmail.status === 200 && (await duplicateEmail.json()).duplicate === true && emailConflict.status === 409 && unmatchedEmail.status === 201 && (await unmatchedEmail.json()).emailIntake.state === 'Unmatched' && rejectedEmailBody.status === 400, 'Email intake reconciliation and deduplication', 'Email metadata matched deterministically, replay was harmless, mutation conflicted, unmatched metadata entered reconciliation and message bodies were rejected.');
 
-    const scopedLoginResponse = await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: 'STF-02', password: 'BrokerPro2026!' }) });
-    const scopedToken = (await scopedLoginResponse.json()).token;
+    const scopedInviteResponse = await request('/staff/invite', { method: 'POST', body: JSON.stringify({ name: 'Scoped Pilot Broker', email: `scoped-${Date.now()}@example.test`, role: 'Senior Commercial Broker', assignedBooks: ['BOK-03'] }) }, token);
+    const scopedInvite = await scopedInviteResponse.json();
+    const scopedLoginResponse = await request('/auth/accept-invite', { method: 'POST', body: JSON.stringify({ email: scopedInvite.email, inviteToken: scopedInvite.inviteToken, password: 'ScopedPilot2026!' }) });
+    const scopedToken = sessionFrom(scopedLoginResponse);
+    await scopedLoginResponse.json();
     const scopedOverview = await request('/exchange/overview', {}, scopedToken).then((response) => response.json());
     assert(scopedLoginResponse.status === 200 && scopedOverview.outbox.length === 0 && scopedOverview.emailIntake.length === 0, 'Book-scoped exchange visibility', 'A non-admin broker could not see outbox, acknowledgement, status or unmatched email records outside assigned books.');
+
+    const scopedNotifications = await request('/notifications', {}, scopedToken).then((response) => response.json());
+    const scopedCommunicationMutation = await request(`/communications/${communication.id}`, { method: 'PATCH', body: JSON.stringify({ body: 'Unauthorized mutation' }) }, scopedToken);
+    assert(scopedNotifications.length === 0 && scopedCommunicationMutation.status === 403, 'Notification and communication book scoping', 'A non-admin broker could not read notifications or mutate a communication draft outside assigned books.');
 
     const laterQuoteResponse = await request('/quotes', { method: 'POST', body: JSON.stringify({ idempotencyKey: 'PHASE4-LATER-QUOTE', quoteData: { clientName: client.name, bookOfBusinessId: 'BOK-01', productLine: 'Commercial property', riskProfile: 'Standard' } }) }, token);
     const laterQuote = (await laterQuoteResponse.json()).quote;
@@ -210,6 +264,31 @@ async function runPhaseTwoTests() {
     const failClosedQuote = (await failClosedQuoteResponse.json()).quote;
     const finalOverview = await request('/exchange/overview', {}, token).then((response) => response.json());
     assert(disableQuotePort.status === 200 && failClosedQuoteResponse.status === 201 && failClosedQuote.submissionLedgerRef.deliveryState === 'Integration Not Configured' && finalOverview.outbox.find((event: any) => event.recordId === failClosedQuote.id)?.state === 'Blocked', 'Runtime connector disable returns to fail-closed state', 'Disabling the quote port immediately returned new submissions to truthful blocked state without losing their durable outbox record.');
+
+    const healthResponse = await request('/health');
+    const readinessResponse = await request('/readiness');
+    const readiness = await readinessResponse.json();
+    assert(healthResponse.status === 200 && healthResponse.headers.get('x-content-type-options') === 'nosniff' && healthResponse.headers.get('x-frame-options') === 'DENY' && Boolean(healthResponse.headers.get('x-correlation-id')) && readinessResponse.status === 200 && readiness.status === 'ready', 'Security headers, correlation and readiness', 'Every response carries baseline security and correlation headers, while readiness verifies storage and required operator credentials.');
+
+    const throttledTarget = `blocked-${Date.now()}@example.test`;
+    const failedLogins: Response[] = [];
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      failedLogins.push(await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: throttledTarget, password: 'WrongPassword2026!' }) }));
+    }
+    assert(failedLogins.slice(0, 5).every((response) => response.status === 401) && failedLogins[5].status === 429 && Boolean(failedLogins[5].headers.get('retry-after')), 'Authentication attempt throttling', 'Repeated failed sign-in attempts were bounded and returned a retry window without disabling legitimate sessions.');
+
+    const corruptDataDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'brokerpro-corrupt-'));
+    const corruptDatabasePath = path.join(corruptDataDirectory, 'db.json');
+    const corruptContents = '{ deliberately invalid json';
+    fs.writeFileSync(corruptDatabasePath, corruptContents, 'utf8');
+    const corruptStartup = spawnSync(process.execPath, ['--import', 'tsx', '--eval', "import('./src/server/db.ts')"], {
+      cwd: process.cwd(),
+      env: { ...process.env, BROKERPRO_DATA_DIR: corruptDataDirectory },
+      encoding: 'utf8',
+    });
+    const corruptFilePreserved = fs.readFileSync(corruptDatabasePath, 'utf8') === corruptContents;
+    fs.rmSync(corruptDataDirectory, { recursive: true, force: true });
+    assert(corruptStartup.status !== 0 && corruptFilePreserved, 'Corrupt repository fails closed', 'An unreadable persisted repository aborted startup and its bytes were not silently replaced with defaults.');
   } finally {
     db.resetForTest();
     server.close();
@@ -219,6 +298,7 @@ async function runPhaseTwoTests() {
   const passed = results.filter((result) => result.passed).length;
   const failed = results.length - passed;
   console.log(`SUMMARY: ${passed} PASSED, ${failed} FAILED.`);
+  fs.rmSync(testDataDirectory, { recursive: true, force: true });
   if (failed > 0) process.exit(1);
 }
 

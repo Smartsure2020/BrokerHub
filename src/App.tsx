@@ -68,7 +68,7 @@ import {
   TenantBranding,
   ViewTab,
 } from './types';
-import { api, clearSession, getAuthToken, setActiveTenantId, setActiveUserId, setAuthToken } from './lib/api';
+import { api } from './lib/api';
 import { getMobileNavigationA11yState } from './lib/mobileNavigationA11y';
 
 type WorkspaceData = {
@@ -221,12 +221,12 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (payload: any) => vo
     try {
       const result = mode === 'sign-in' ? await api.login(email, password) : await api.acceptInvite(email, inviteToken, password);
       const authResult = result as any;
-      setAuthToken(authResult.token); setActiveTenantId(mode === 'sign-in' ? authResult.tenantId : 'hrs-insurance'); setActiveUserId(authResult.user?.id || ''); onAuthenticated(mode === 'sign-in' ? authResult : { ...authResult, principalType: 'brokerage', tenantId: 'hrs-insurance', tenantBranding: null });
+      onAuthenticated(mode === 'sign-in' ? authResult : { ...authResult, principalType: 'brokerage', tenantId: 'hrs-insurance', tenantBranding: null });
     } catch (err: any) { setError(err.message || 'Unable to continue.'); }
     finally { setSaving(false); }
   };
-  return <div className="auth-shell"><div className="auth-panel"><div className="brand-mark">BP</div><p className="eyebrow">BrokerPro SA</p><h1>{mode === 'sign-in' ? 'Sign in to your brokerage workspace' : 'Accept your invitation'}</h1><p className="muted">Use the existing prototype authentication flow to access records returned for your brokerage.</p>
-    <form onSubmit={submit} className="stack-form"><label>Email or user ID<input required value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" /></label>{mode === 'invite' && <label>Invitation token<input required value={inviteToken} onChange={(e) => setInviteToken(e.target.value)} /></label>}<label>Password<input required type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete={mode === 'sign-in' ? 'current-password' : 'new-password'} /></label>{error && <InlineError message={error} />}<Button type="submit" disabled={saving}>{saving ? 'Working…' : mode === 'sign-in' ? 'Sign in' : 'Accept invitation'}</Button></form>
+  return <div className="auth-shell"><div className="auth-panel"><div className="brand-mark">BP</div><p className="eyebrow">BrokerPro SA</p><h1>{mode === 'sign-in' ? 'Sign in to your brokerage workspace' : 'Accept your invitation'}</h1><p className="muted">Your session is protected by a secure server-managed cookie and expires automatically.</p>
+    <form onSubmit={submit} className="stack-form"><label>Email or user ID<input required value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" /></label>{mode === 'invite' && <label>Invitation token<input required value={inviteToken} onChange={(e) => setInviteToken(e.target.value)} autoComplete="off" /></label>}<label>Password<input required type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete={mode === 'sign-in' ? 'current-password' : 'new-password'} /></label>{mode === 'invite' && <small className="muted">Use at least 12 characters with uppercase, lowercase, a number and a special character.</small>}{error && <InlineError message={error} />}<Button type="submit" disabled={saving}>{saving ? 'Working…' : mode === 'sign-in' ? 'Sign in' : 'Accept invitation'}</Button></form>
     <button className="text-button" onClick={() => { setMode(mode === 'sign-in' ? 'invite' : 'sign-in'); setError(''); }}>{mode === 'sign-in' ? 'I have an invitation' : 'Back to sign in'}</button>
   </div></div>;
 }
@@ -264,15 +264,13 @@ function App() {
       ]);
       setWorkspace({ branding, books, staff, clients, quotes, claims, documents, actions, policies, notifications, communications, activities, drafts, ports, integrationExceptions, exchange, sla });
     } catch (err: any) {
-      if (err.status === 401) { clearSession(); setUser(null); }
+      if (err.status === 401) setUser(null);
       setLoadError(err.message || 'The workspace could not be loaded.');
     } finally { setLoading(false); }
   };
 
   useEffect(() => {
-    const token = getAuthToken();
-    if (!token) { setAuthResolved(true); return; }
-    api.getMe().then((result) => { setActiveTenantId(result.tenantId); setUser(result.user || result.platformUser || null); if (result.tenantBranding) setWorkspace((current) => ({ ...current, branding: result.tenantBranding! })); }).catch(() => clearSession()).finally(() => setAuthResolved(true));
+    api.getMe().then((result) => { setUser(result.user || result.platformUser || null); if (result.tenantBranding) setWorkspace((current) => ({ ...current, branding: result.tenantBranding! })); }).catch(() => undefined).finally(() => setAuthResolved(true));
   }, []);
 
   useEffect(() => {
@@ -338,12 +336,11 @@ function App() {
 
   useEffect(() => { if (user && user.role !== 'Platform Superuser') loadWorkspace(); }, [user]);
 
-  const handleAuthenticated = (result: any) => { setActiveTenantId(result.tenantId); setUser(result.user || result.platformUser); setWorkspace((current) => ({ ...current, branding: result.tenantBranding || current.branding })); setScreen(result.principalType === 'platform' ? 'platform-control' : readRouteState().screen === 'platform-control' ? 'dashboard' : readRouteState().screen); };
+  const handleAuthenticated = (result: any) => { setUser(result.user || result.platformUser); setWorkspace((current) => ({ ...current, branding: result.tenantBranding || current.branding })); setScreen(result.principalType === 'platform' ? 'platform-control' : readRouteState().screen === 'platform-control' ? 'dashboard' : readRouteState().screen); };
   const navigate = (next: ViewTab) => { setScreen(next); setMobileOpen(false); setShowNotifications(false); setShowAccountMenu(false); setSearch(''); };
   const refreshAfterMutation = async () => { await loadWorkspace(); };
   const handleSignOut = async () => {
     await api.logout().catch(() => undefined);
-    clearSession();
     setShowAccountMenu(false);
     setShowNotifications(false);
     setWorkspace(emptyWorkspace);
@@ -977,7 +974,7 @@ function BrokerageAdminScreen({ workspace, refresh }: any) {
                           }
                         >
                           <option>Active</option>
-                          <option>Invited</option>
+                          <option disabled>Invited</option>
                           <option>Suspended</option>
                         </select>
                       </td>

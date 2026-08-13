@@ -56,19 +56,19 @@ export const INITIAL_BOOKS_OF_BUSINESS: BookOfBusiness[] = [
 export const INITIAL_STAFF_MEMBERS: StaffMember[] = [
   {
     id: 'STF-01', name: 'Johan Meyer', email: 'johan.m@hrsinsurance.co.za', role: 'Brokerage Administrator (HRS)' as UserRole,
-    assignedBooks: ['BOK-01', 'BOK-02'], status: 'Active', password: 'BrokerPro2026!', quotesCount: 0, quotesCapacityPct: 0, claimsCount: 0, claimsCapacityPct: 0, dueTodayCount: 0,
+    assignedBooks: ['BOK-01', 'BOK-02'], status: 'Active', quotesCount: 0, quotesCapacityPct: 0, claimsCount: 0, claimsCapacityPct: 0, dueTodayCount: 0,
   },
   {
     id: 'STF-02', name: 'John Smith', email: 'john.s@hrsinsurance.co.za', role: 'Senior Commercial Broker',
-    assignedBooks: ['BOK-03'], status: 'Active', password: 'BrokerPro2026!', quotesCount: 0, quotesCapacityPct: 0, claimsCount: 0, claimsCapacityPct: 0, dueTodayCount: 0,
+    assignedBooks: ['BOK-03'], status: 'Active', quotesCount: 0, quotesCapacityPct: 0, claimsCount: 0, claimsCapacityPct: 0, dueTodayCount: 0,
   },
   {
     id: 'STF-03', name: 'Amara Patel', email: 'amara.p@hrsinsurance.co.za', role: 'Claims Liaison',
-    assignedBooks: ['BOK-04'], status: 'Active', password: 'BrokerPro2026!', quotesCount: 0, quotesCapacityPct: 0, claimsCount: 0, claimsCapacityPct: 0, dueTodayCount: 0,
+    assignedBooks: ['BOK-04'], status: 'Active', quotesCount: 0, quotesCapacityPct: 0, claimsCount: 0, claimsCapacityPct: 0, dueTodayCount: 0,
   },
   {
     id: 'STF-04', name: 'Sarah van Wyk', email: 'sarah.vw@hrsinsurance.co.za', role: 'Brokerage Operations Manager',
-    assignedBooks: ['BOK-01', 'BOK-02', 'BOK-03', 'BOK-04'], status: 'Active', password: 'BrokerPro2026!', quotesCount: 0, quotesCapacityPct: 0, claimsCount: 0, claimsCapacityPct: 0, dueTodayCount: 0,
+    assignedBooks: ['BOK-01', 'BOK-02', 'BOK-03', 'BOK-04'], status: 'Active', quotesCount: 0, quotesCapacityPct: 0, claimsCount: 0, claimsCapacityPct: 0, dueTodayCount: 0,
   },
 ];
 
