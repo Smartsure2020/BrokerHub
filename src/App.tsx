@@ -69,6 +69,7 @@ import {
   ViewTab,
 } from './types';
 import { api, clearSession, getAuthToken, setActiveTenantId, setActiveUserId, setAuthToken } from './lib/api';
+import { getMobileNavigationA11yState } from './lib/mobileNavigationA11y';
 
 type WorkspaceData = {
   branding: TenantBranding;
@@ -239,6 +240,7 @@ function App() {
   const initialRoute = readRouteState();
   const [screen, setScreen] = useState<ViewTab>(initialRoute.screen);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState(() => window.matchMedia('(max-width: 820px)').matches);
   const [search, setSearch] = useState('');
   const [showNotifications, setShowNotifications] = useState(false);
   const [showAccountMenu, setShowAccountMenu] = useState(false);
@@ -271,6 +273,14 @@ function App() {
     const token = getAuthToken();
     if (!token) { setAuthResolved(true); return; }
     api.getMe().then((result) => { setActiveTenantId(result.tenantId); setUser(result.user || result.platformUser || null); if (result.tenantBranding) setWorkspace((current) => ({ ...current, branding: result.tenantBranding! })); }).catch(() => clearSession()).finally(() => setAuthResolved(true));
+  }, []);
+
+  useEffect(() => {
+    const mediaQuery = window.matchMedia('(max-width: 820px)');
+    const onViewportChange = () => setIsMobileViewport(mediaQuery.matches);
+    onViewportChange();
+    mediaQuery.addEventListener('change', onViewportChange);
+    return () => mediaQuery.removeEventListener('change', onViewportChange);
   }, []);
 
   useEffect(() => {
@@ -340,13 +350,15 @@ function App() {
     setUser(null);
   };
 
+  const mobileNavigationA11y = getMobileNavigationA11yState(isMobileViewport, mobileOpen);
+
   if (!authResolved) return <LoadingState label="Preparing sign-in…" />;
   if (!user) return <AuthScreen onAuthenticated={handleAuthenticated} />;
   if (user.role === 'Platform Superuser') return <PlatformControlCenter user={user} onSignOut={handleSignOut} />;
 
   return <div className="app-shell" style={{ '--accent': workspace.branding.accentColor, '--primary': workspace.branding.primaryColor } as React.CSSProperties}>
     <header className="topbar"><div className="topbar-left"><button className="icon-button mobile-only" aria-label="Open navigation" onClick={() => setMobileOpen(true)}><Menu size={20} /></button><div className="brand-mark small">BP</div><div className="tenant-lockup"><strong>{workspace.branding.brokerageName || 'Brokerage workspace'}</strong><span>{workspace.branding.coBrandingText}</span></div></div><div className="topbar-actions"><div className="global-search"><Search size={16} /><input aria-label="Global search" placeholder="Search clients, policies, quotes…" value={search} onChange={(e) => setSearch(e.target.value)} onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); setSearch(''); } }} />{search && <SearchResults query={search} workspace={workspace} navigate={navigate} setSelectedClientId={setSelectedClientId} setSelectedPolicyId={setSelectedPolicyId} setSelectedQuoteId={setSelectedQuoteId} setSelectedClaimId={setSelectedClaimId} />}</div><button className="icon-button notification-button" aria-label="Notifications" onClick={() => setShowNotifications(!showNotifications)}><Bell size={18} />{workspace.notifications.some((item) => item.unread) && <span className="notification-dot" />}</button><button ref={accountTriggerRef} className="user-chip account-trigger" aria-haspopup="menu" aria-expanded={showAccountMenu} onClick={() => setShowAccountMenu(!showAccountMenu)}><span className="avatar">{user.name.slice(0, 1).toUpperCase()}</span><span className="user-chip-copy"><strong>{user.name}</strong><small>{user.role}</small></span><ChevronDown size={14} /></button>{showAccountMenu && <div ref={accountMenuRef} className="account-menu" role="menu"><div className="account-menu-heading"><strong>{user.name}</strong><small>{user.email}</small></div><button role="menuitem" onClick={handleSignOut}><ArrowLeft size={15} /> Sign out</button></div>}</div></header>
-    <div className="app-body"><aside ref={mobileNavRef} className={`sidebar ${mobileOpen ? 'open' : ''}`} role={mobileOpen ? 'dialog' : undefined} aria-modal={mobileOpen ? 'true' : undefined} aria-label={mobileOpen ? 'Workspace navigation' : undefined}>{mobileOpen && <button ref={mobileCloseRef} className="icon-button mobile-close" aria-label="Close navigation" onClick={() => setMobileOpen(false)}><X size={19} /></button>}<div className="sidebar-section-label">Workspace</div>{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={`nav-item ${screen === id ? 'active' : ''} ${id === 'brokerage-admin' && !user.role.includes('Administrator') && !user.role.includes('Operations Manager') ? 'hidden-nav' : ''}`} onClick={() => navigate(id)}><Icon size={17} /><span>{label}</span>{id === 'actions-required' && workspace.actions.length > 0 && <span className="nav-count">{workspace.actions.length}</span>}</button>)}<div className="sidebar-footer"><LockKeyhole size={14} /> Local prototype state</div></aside>{mobileOpen && <div className="sidebar-scrim" aria-hidden="true" onClick={() => setMobileOpen(false)} />}
+    <div className="app-body"><aside ref={mobileNavRef} className={`sidebar ${mobileOpen ? 'open' : ''}`} {...mobileNavigationA11y}>{mobileOpen && <button ref={mobileCloseRef} className="icon-button mobile-close" aria-label="Close navigation" onClick={() => setMobileOpen(false)}><X size={19} /></button>}<div className="sidebar-section-label">Workspace</div>{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={`nav-item ${screen === id ? 'active' : ''} ${id === 'brokerage-admin' && !user.role.includes('Administrator') && !user.role.includes('Operations Manager') ? 'hidden-nav' : ''}`} onClick={() => navigate(id)}><Icon size={17} /><span>{label}</span>{id === 'actions-required' && workspace.actions.length > 0 && <span className="nav-count">{workspace.actions.length}</span>}</button>)}<div className="sidebar-footer"><LockKeyhole size={14} /> Local prototype state</div></aside>{mobileOpen && <div className="sidebar-scrim" aria-hidden="true" onClick={() => setMobileOpen(false)} />}
       <main className="main-content">{loadError && <InlineError message={loadError} onRetry={loadWorkspace} />}{loading && <LoadingState />}{!loading && <ScreenRouter screen={screen} workspace={workspace} user={user} navigate={navigate} refresh={refreshAfterMutation} selectedClientId={selectedClientId} setSelectedClientId={setSelectedClientId} selectedPolicyId={selectedPolicyId} setSelectedPolicyId={setSelectedPolicyId} selectedQuoteId={selectedQuoteId} setSelectedQuoteId={setSelectedQuoteId} selectedClaimId={selectedClaimId} setSelectedClaimId={setSelectedClaimId} />}</main></div>
     {showNotifications && <NotificationDrawer notifications={workspace.notifications} onClose={() => setShowNotifications(false)} onRefresh={loadWorkspace} navigate={navigate} setSelectedQuoteId={setSelectedQuoteId} setSelectedClaimId={setSelectedClaimId} />}
   </div>;

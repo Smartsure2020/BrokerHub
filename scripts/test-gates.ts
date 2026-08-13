@@ -2,6 +2,7 @@ import express from 'express';
 import { apiRouter } from '../src/server/routes/apiRouter.js';
 import { db } from '../src/server/db.js';
 import { Server } from 'http';
+import { getMobileNavigationA11yState } from '../src/lib/mobileNavigationA11y.js';
 
 const platformTestPassword = process.env.BROKERPRO_PLATFORM_PASSWORD || `test-platform-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 process.env.BROKERPRO_PLATFORM_PASSWORD = platformTestPassword;
@@ -29,6 +30,14 @@ async function runPhaseTwoTests() {
 
   try {
     db.resetForTest();
+
+    // Regression: QA-001 — closed mobile navigation remained exposed to assistive technology.
+    // Found by /qa on 2026-08-13
+    // Report: .gstack/qa-reports/qa-report-brokerhub-production-up-railway-app-2026-08-13.md
+    const closedMobileNavigation = getMobileNavigationA11yState(true, false);
+    const openMobileNavigation = getMobileNavigationA11yState(true, true);
+    const closedDesktopNavigation = getMobileNavigationA11yState(false, false);
+    assert(closedMobileNavigation['aria-hidden'] === 'true' && closedMobileNavigation.inert === true && openMobileNavigation.role === 'dialog' && openMobileNavigation['aria-modal'] === 'true' && closedDesktopNavigation['aria-hidden'] === undefined && closedDesktopNavigation.inert === undefined, 'Closed mobile navigation accessibility', 'Closed mobile navigation is inert and hidden from assistive technology while desktop navigation remains accessible.');
 
     const loginResponse = await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: 'STF-01', password: 'BrokerPro2026!' }) });
     const login = await loginResponse.json();
