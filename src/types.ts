@@ -20,12 +20,6 @@ export type ViewTab =
   | 'admin-queue'
   | 'platform-control';
 
-declare global {
-  interface ArrayConstructor {
-    from(arrayLike: any): any[];
-  }
-}
-
 export type PlatformWorkspaceLifecycle = 'Draft' | 'Pilot' | 'Active' | 'Suspended';
 export type IntegrationMetadataState = 'Unconfigured' | 'Standby' | 'Exception';
 

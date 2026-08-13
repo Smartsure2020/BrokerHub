@@ -18,9 +18,9 @@ Open the local URL printed by the server. No external API key is required.
 Prototype accounts:
 
 - Brokerage administrator: `STF-01` / `BrokerPro2026!`
-- Platform operator: `platform@brokerpro.local` / `BrokerProPlatform2026!`
+- Platform operator: `platform@brokerpro.local` / the value configured in `BROKERPRO_PLATFORM_PASSWORD`
 
-These credentials are synthetic acceptance credentials only. Replace the identity and session design before using real data.
+Set `BROKERPRO_PLATFORM_PASSWORD` in the local environment or Railway service variables before using the platform control centre. There is no platform-password fallback. If the variable is absent, platform-superuser sign-in is denied.
 
 ## Validate the project
 
@@ -46,7 +46,7 @@ The test suite covers the Phase 2 workflows and the Phase 3 entry gate, platform
 
 ## Credential handling and deferred security
 
-Do not commit real passwords, invitation tokens, customer data, policy data or secrets. Prototype session tokens currently use browser local storage, and seeded passwords are intentionally synthetic. Production identity provider, password reset, password hashing, POPIA controls, production-grade multi-tenant isolation and secure session storage remain deferred.
+Do not commit real passwords, invitation tokens, customer data, policy data or secrets. Set `BROKERPRO_PLATFORM_PASSWORD` through a local secret manager or Railway environment variable, never in source control. Prototype session tokens currently use browser local storage, and seeded brokerage passwords are intentionally synthetic. Production identity provider, password reset, password hashing, POPIA controls, production-grade multi-tenant isolation and secure session storage remain deferred.
 
 ## Architecture
 

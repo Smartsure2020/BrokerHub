@@ -3,6 +3,9 @@ import { apiRouter } from '../src/server/routes/apiRouter.js';
 import { db } from '../src/server/db.js';
 import { Server } from 'http';
 
+const platformTestPassword = process.env.BROKERPRO_PLATFORM_PASSWORD || `test-platform-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+process.env.BROKERPRO_PLATFORM_PASSWORD = platformTestPassword;
+
 type TestResult = { name: string; passed: boolean; detail: string };
 
 async function runPhaseTwoTests() {
@@ -87,7 +90,12 @@ async function runPhaseTwoTests() {
     const brandingAfter = await request('/tenant/branding', {}, token).then((response) => response.json());
     assert(brandingResponse.status === 200 && brandingAfter.brokerageName === 'Isolated Test Brokerage', 'Branding save and reload', 'Branding changes persisted through the server endpoint.');
 
-    const platformLoginResponse = await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: 'platform@brokerpro.local', password: 'BrokerProPlatform2026!' }) });
+    delete process.env.BROKERPRO_PLATFORM_PASSWORD;
+    const missingPlatformPasswordResponse = await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: 'platform@brokerpro.local', password: platformTestPassword }) });
+    process.env.BROKERPRO_PLATFORM_PASSWORD = platformTestPassword;
+    assert(missingPlatformPasswordResponse.status === 401, 'Platform password fails closed', 'Platform-superuser authentication is denied when BROKERPRO_PLATFORM_PASSWORD is absent.');
+
+    const platformLoginResponse = await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: 'platform@brokerpro.local', password: platformTestPassword }) });
     const platformLogin = await platformLoginResponse.json();
     const platformToken = platformLogin.token as string;
     assert(platformLoginResponse.status === 200 && platformLogin.principalType === 'platform' && Boolean(platformToken), 'Platform superuser authentication', 'Platform control-centre access uses a separate server principal.');

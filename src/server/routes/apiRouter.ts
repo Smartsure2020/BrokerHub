@@ -32,6 +32,11 @@ function sanitizePlatformUser(user: any) {
   return rest;
 }
 
+function platformPasswordMatches(password: unknown): boolean {
+  const configuredPassword = process.env.BROKERPRO_PLATFORM_PASSWORD;
+  return Boolean(configuredPassword && typeof password === 'string' && password === configuredPassword);
+}
+
 function requirePlatform(req: AuthenticatedRequest, res: Response): boolean {
   if (req.isPlatformSuperuser && req.platformUser) return true;
   res.status(403).json({ error: 'Platform Permission Denied', message: 'Only platform superusers can access the brokerage control centre.', status: 403 });
@@ -106,7 +111,7 @@ apiRouter.post('/auth/login', (req: AuthenticatedRequest, res: Response) => {
   const user = staffList.find((s) => s.id === target || s.email.toLowerCase() === target.toLowerCase());
   const platformUser = db.get('platformUsers').find((s) => s.id === target || s.email.toLowerCase() === target.toLowerCase());
 
-  const passwordMatches = user ? Boolean(user.password && password && password === user.password) : Boolean(platformUser && password && password === 'BrokerProPlatform2026!');
+  const passwordMatches = user ? Boolean(user.password && password && password === user.password) : Boolean(platformUser && platformPasswordMatches(password));
   if ((!user && !platformUser) || !passwordMatches) {
     db.logAudit({
       tenantId: 'hrs-insurance',
