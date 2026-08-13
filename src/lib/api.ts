@@ -11,6 +11,7 @@ import {
   DraftItem,
   NotificationItem,
   CommunicationDraft
+  , PlatformUser, BrokerageWorkspaceRecord, PlatformActivityEntry, ProvisioningReceipt, IntegrationException
 } from '../types';
 
 let activeUserId = localStorage.getItem('brokerpro_user_id') || '';
@@ -71,7 +72,7 @@ async function fetchApi<T>(endpoint: string, options: RequestInit = {}): Promise
 
 export const api = {
   // Auth & Session
-  login: (emailOrUserId: string, password?: string) => fetchApi<{ token: string; user: StaffMember; expiresAt: string; tenantBranding: TenantBranding }>('/auth/login', {
+  login: (emailOrUserId: string, password?: string) => fetchApi<{ token: string; user?: StaffMember; platformUser?: PlatformUser; principalType: 'brokerage' | 'platform'; tenantId: string; expiresAt: string; tenantBranding: TenantBranding | null }>('/auth/login', {
     method: 'POST',
     body: JSON.stringify({ userId: emailOrUserId, password }),
   }),
@@ -80,7 +81,13 @@ export const api = {
     method: 'POST',
     body: JSON.stringify({ email, inviteToken, password }),
   }),
-  getMe: () => fetchApi<{ user: StaffMember; tenantId: string; isBrokerageAdmin: boolean; tenantBranding: TenantBranding }>('/auth/me'),
+  getMe: () => fetchApi<{ user?: StaffMember; platformUser?: PlatformUser; principalType: 'brokerage' | 'platform'; tenantId: string; isBrokerageAdmin: boolean; isPlatformSuperuser: boolean; tenantBranding: TenantBranding | null }>('/auth/me'),
+
+  // Platform control centre
+  getPlatformWorkspaces: () => fetchApi<BrokerageWorkspaceRecord[]>('/platform/workspaces'),
+  getPlatformActivity: () => fetchApi<PlatformActivityEntry[]>('/platform/activity'),
+  createBrokerageWorkspace: (data: any) => fetchApi<{ workspace: BrokerageWorkspaceRecord; provisioningReceipt: ProvisioningReceipt }>('/platform/workspaces/onboarding', { method: 'POST', body: JSON.stringify(data) }),
+  updateBrokerageLifecycle: (tenantId: string, lifecycleState: BrokerageWorkspaceRecord['lifecycleState']) => fetchApi<BrokerageWorkspaceRecord>(`/platform/workspaces/${tenantId}/lifecycle`, { method: 'PATCH', body: JSON.stringify({ lifecycleState }) }),
 
   // Drafts
   getDrafts: () => fetchApi<DraftItem[]>('/drafts'),
@@ -121,6 +128,10 @@ export const api = {
 
   // Neutral Ports
   getPorts: () => fetchApi<NeutralIntegrationPort[]>('/tenant/ports'),
+  updatePortMetadata: (id: string, data: Partial<NeutralIntegrationPort>) => fetchApi<NeutralIntegrationPort>(`/tenant/ports/${id}/metadata`, { method: 'PATCH', body: JSON.stringify(data) }),
+  getIntegrationExceptions: () => fetchApi<IntegrationException[]>('/tenant/integration-exceptions'),
+  createIntegrationException: (data: Partial<IntegrationException>) => fetchApi<IntegrationException>('/tenant/integration-exceptions', { method: 'POST', body: JSON.stringify(data) }),
+  updateIntegrationExceptionState: (id: string, state: IntegrationException['state']) => fetchApi<IntegrationException>(`/tenant/integration-exceptions/${id}/state`, { method: 'PATCH', body: JSON.stringify({ state }) }),
 
   // Staff & Membership
   getStaff: () => fetchApi<StaffMember[]>('/staff'),
@@ -137,6 +148,8 @@ export const api = {
 
   // Books of Business
   getBooks: () => fetchApi<BookOfBusiness[]>('/books'),
+  createBook: (name: string) => fetchApi<BookOfBusiness>('/books', { method: 'POST', body: JSON.stringify({ name }) }),
+  assignBook: (id: string, staffId: string) => fetchApi<{ book: BookOfBusiness; staff: StaffMember }>(`/books/${id}/assign`, { method: 'PATCH', body: JSON.stringify({ staffId }) }),
 
   // Clients
   getClients: () => fetchApi<Client[]>('/clients'),

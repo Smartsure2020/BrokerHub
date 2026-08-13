@@ -3,6 +3,9 @@ import { apiRouter } from '../src/server/routes/apiRouter.js';
 import { db } from '../src/server/db.js';
 import { Server } from 'http';
 
+const platformTestPassword = process.env.BROKERPRO_PLATFORM_PASSWORD || `test-platform-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+process.env.BROKERPRO_PLATFORM_PASSWORD = platformTestPassword;
+
 type TestResult = { name: string; passed: boolean; detail: string };
 
 async function runPhaseTwoTests() {
@@ -86,6 +89,48 @@ async function runPhaseTwoTests() {
     const brandingResponse = await request('/tenant/branding', { method: 'PUT', body: JSON.stringify({ ...brandingBefore, brokerageName: 'Isolated Test Brokerage' }) }, token);
     const brandingAfter = await request('/tenant/branding', {}, token).then((response) => response.json());
     assert(brandingResponse.status === 200 && brandingAfter.brokerageName === 'Isolated Test Brokerage', 'Branding save and reload', 'Branding changes persisted through the server endpoint.');
+
+    delete process.env.BROKERPRO_PLATFORM_PASSWORD;
+    const missingPlatformPasswordResponse = await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: 'platform@brokerpro.local', password: platformTestPassword }) });
+    process.env.BROKERPRO_PLATFORM_PASSWORD = platformTestPassword;
+    assert(missingPlatformPasswordResponse.status === 401, 'Platform password fails closed', 'Platform-superuser authentication is denied when BROKERPRO_PLATFORM_PASSWORD is absent.');
+
+    const platformLoginResponse = await request('/auth/login', { method: 'POST', body: JSON.stringify({ userId: 'platform@brokerpro.local', password: platformTestPassword }) });
+    const platformLogin = await platformLoginResponse.json();
+    const platformToken = platformLogin.token as string;
+    assert(platformLoginResponse.status === 200 && platformLogin.principalType === 'platform' && Boolean(platformToken), 'Platform superuser authentication', 'Platform control-centre access uses a separate server principal.');
+
+    const initialPlatformWorkspaces = await request('/platform/workspaces', {}, platformToken).then((response) => response.json());
+    const operationalCountsBeforeOnboarding = { clients: db.get('clients').length, quotes: db.get('quotes').length, claims: db.get('claims').length, documents: db.get('documents').length };
+    const onboardingResponse = await request('/platform/workspaces/onboarding', { method: 'POST', body: JSON.stringify({ legalName: 'Phase Three Brokerage (Pty) Ltd', tradingName: 'Phase Three Brokerage', primaryContactName: 'Nandi Test', primaryContactEmail: 'nandi@example.test', intendedSubdomain: `phase-three-${Date.now()}`, branding: { primaryColor: '#12243d', accentColor: '#0F6E56', coBrandingText: 'Brokerage workspace' }, plannedBooks: ['Commercial property'], initialAdministratorName: 'Nandi Test', initialAdministratorEmail: 'nandi@example.test', initialAdministratorRole: 'Brokerage Administrator' }) }, platformToken);
+    const onboarding = await onboardingResponse.json();
+    assert(onboardingResponse.status === 201 && onboarding.workspace.lifecycleState === 'Draft' && onboarding.provisioningReceipt.result === 'Workspace record created' && onboarding.provisioningReceipt.activationDependencies.length > 0 && db.get('clients').length === operationalCountsBeforeOnboarding.clients && db.get('quotes').length === operationalCountsBeforeOnboarding.quotes && db.get('claims').length === operationalCountsBeforeOnboarding.claims && db.get('documents').length === operationalCountsBeforeOnboarding.documents, 'Platform onboarding creates registry only', 'A platform operator created a durable workspace record and immutable receipt without creating operational dummy data.');
+
+    const pilotResponse = await request(`/platform/workspaces/${onboarding.workspace.tenantId}/lifecycle`, { method: 'PATCH', body: JSON.stringify({ lifecycleState: 'Pilot' }) }, platformToken);
+    const activeResponse = await request(`/platform/workspaces/${onboarding.workspace.tenantId}/lifecycle`, { method: 'PATCH', body: JSON.stringify({ lifecycleState: 'Active' }) }, platformToken);
+    const invalidTransition = await request(`/platform/workspaces/${onboarding.workspace.tenantId}/lifecycle`, { method: 'PATCH', body: JSON.stringify({ lifecycleState: 'Draft' }) }, platformToken);
+    const platformActivity = await request('/platform/activity', {}, platformToken).then((response) => response.json());
+    assert(pilotResponse.status === 200 && activeResponse.status === 200 && invalidTransition.status === 409 && platformActivity.some((entry: any) => entry.action === 'BROKERAGE_WORKSPACE_CREATED') && platformActivity.filter((entry: any) => entry.workspaceId === onboarding.workspace.tenantId).length >= 3, 'Server-validated brokerage lifecycle ledger', 'Lifecycle transitions were validated by the server and recorded in the append-only platform activity ledger.');
+
+    const platformOperationalAccess = await request('/clients', {}, platformToken);
+    const brokerageControlAccess = await request('/platform/workspaces', {}, token);
+    assert(platformOperationalAccess.status === 403 && brokerageControlAccess.status === 403, 'Control-centre authorization boundary', 'Platform operators cannot enter brokerage operations and brokerage users cannot enter the platform control centre.');
+
+    const inviteResponse = await request('/staff/invite', { method: 'POST', body: JSON.stringify({ name: 'Invited Phase Three User', email: `invite-${Date.now()}@example.test`, role: 'Senior Commercial Broker', assignedBooks: ['BOK-01'] }) }, token);
+    const invite = await inviteResponse.json();
+    const staffAfterInvite = await request('/staff', {}, token).then((response) => response.json());
+    assert(inviteResponse.status === 201 && Boolean(invite.inviteToken) && staffAfterInvite.find((member: any) => member.id === invite.id)?.inviteToken === undefined, 'Server-backed staff invitation reveal', 'Invitation state is surfaced and the token is returned only by the creation response.');
+
+    const newBookResponse = await request('/books', { method: 'POST', body: JSON.stringify({ name: `Phase Three Book ${Date.now()}` }) }, token);
+    const newBook = await newBookResponse.json();
+    const assignmentResponse = await request(`/books/${newBook.id}/assign`, { method: 'PATCH', body: JSON.stringify({ staffId: 'STF-01' }) }, token);
+    assert(newBookResponse.status === 201 && assignmentResponse.status === 200 && assignmentResponse.json && (await assignmentResponse.clone().json()).book.assignedBroker === 'Johan Meyer', 'Server-confirmed book creation and assignment', 'A brokerage administrator created and assigned a book through confirmed server operations.');
+
+    const metadataResponse = await request('/tenant/ports/PORT-01/metadata', { method: 'PATCH', body: JSON.stringify({ owner: 'Integration owner', environment: 'Pilot', metadataState: 'Standby', supportContact: 'support@example.test' }) }, token);
+    const exceptionResponse = await request('/tenant/integration-exceptions', { method: 'POST', body: JSON.stringify({ portId: 'PORT-01', summary: 'Acceptance exception' }) }, token);
+    const portsAfterMetadata = await request('/tenant/ports', {}, token).then((response) => response.json());
+    const exceptionsAfterQueue = await request('/tenant/integration-exceptions', {}, token).then((response) => response.json());
+    assert(metadataResponse.status === 200 && portsAfterMetadata.find((port: any) => port.id === 'PORT-01')?.status === 'Integration Not Configured' && exceptionResponse.status === 201 && exceptionsAfterQueue[0]?.correlationId, 'Neutral metadata and exception queue', 'Connector metadata and correlation-backed exceptions remain local while every port stays Integration Not Configured.');
   } finally {
     db.resetForTest();
     server.close();

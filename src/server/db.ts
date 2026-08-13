@@ -17,6 +17,7 @@ import {
   CommunicationDraft,
   ActivityEvent,
   SLAPreferences
+  , BrokerageWorkspaceRecord, PlatformActivityEntry, PlatformUser, ProvisioningReceipt, IntegrationException
 } from '../types.js';
 import { AuditLogEntry } from './types.js';
 import { 
@@ -24,6 +25,8 @@ import {
   INITIAL_BOOKS_OF_BUSINESS,
   INITIAL_STAFF_MEMBERS,
   INITIAL_NEUTRAL_PORTS,
+  INITIAL_BROKERAGE_WORKSPACES,
+  INITIAL_PLATFORM_USERS,
 } from '../data/mockData.js';
 
 export interface DatabaseSchema {
@@ -45,6 +48,11 @@ export interface DatabaseSchema {
   activityEvents: ActivityEvent[];
   slaPreferences: SLAPreferences;
   documentFiles: Record<string, { bufferBase64: string; mimeType: string; name: string }>;
+  platformUsers: PlatformUser[];
+  brokerageWorkspaces: BrokerageWorkspaceRecord[];
+  platformActivity: PlatformActivityEntry[];
+  provisioningReceipts: ProvisioningReceipt[];
+  integrationExceptions: IntegrationException[];
 }
 
 const DATA_DIR =
@@ -78,6 +86,11 @@ function getDefaultData(): DatabaseSchema {
       dashboardPriorityOrdering: 'urgent-first',
     },
     documentFiles: {},
+    platformUsers: [...INITIAL_PLATFORM_USERS],
+    brokerageWorkspaces: INITIAL_BROKERAGE_WORKSPACES.map((workspace) => ({ ...workspace, branding: { ...workspace.branding } })),
+    platformActivity: [],
+    provisioningReceipts: [],
+    integrationExceptions: [],
   };
 }
 
@@ -92,7 +105,17 @@ class DatabaseService {
     try {
       if (fs.existsSync(DB_FILE_PATH)) {
         const fileContent = fs.readFileSync(DB_FILE_PATH, 'utf-8');
-        return JSON.parse(fileContent);
+        const loaded = JSON.parse(fileContent) as Partial<DatabaseSchema>;
+        const defaults = getDefaultData();
+        return {
+          ...defaults,
+          ...loaded,
+          platformUsers: loaded.platformUsers || defaults.platformUsers,
+          brokerageWorkspaces: loaded.brokerageWorkspaces || defaults.brokerageWorkspaces,
+          platformActivity: loaded.platformActivity || defaults.platformActivity,
+          provisioningReceipts: loaded.provisioningReceipts || defaults.provisioningReceipts,
+          integrationExceptions: loaded.integrationExceptions || defaults.integrationExceptions,
+        };
       }
     } catch (err) {
       console.error('Failed to load db.json, initializing fresh data:', err);

@@ -13,6 +13,7 @@
   "books": [
     {
       "id": "BOK-01",
+      "tenantId": "hrs-insurance",
       "name": "Commercial Property & Multi-Peril",
       "clientCount": 0,
       "totalSumInsured": 0,
@@ -20,6 +21,7 @@
     },
     {
       "id": "BOK-02",
+      "tenantId": "hrs-insurance",
       "name": "Heavy Transport & Logistics Fleet",
       "clientCount": 0,
       "totalSumInsured": 0,
@@ -27,6 +29,7 @@
     },
     {
       "id": "BOK-03",
+      "tenantId": "hrs-insurance",
       "name": "Corporate Liability & Cyber",
       "clientCount": 0,
       "totalSumInsured": 0,
@@ -34,6 +37,7 @@
     },
     {
       "id": "BOK-04",
+      "tenantId": "hrs-insurance",
       "name": "Engineering & Plant All-Risks",
       "clientCount": 0,
       "totalSumInsured": 0,
@@ -116,49 +120,63 @@
       "name": "Quote Submission Port",
       "responsibility": "Records quote submissions for later processing handoff",
       "status": "Integration Not Configured",
-      "lastHealthCheck": ""
+      "lastHealthCheck": "",
+      "environment": "Not selected",
+      "metadataState": "Unconfigured"
     },
     {
       "id": "PORT-02",
       "name": "Claim Submission Port",
       "responsibility": "Records FNOL and evidence intake for later processing handoff",
       "status": "Integration Not Configured",
-      "lastHealthCheck": ""
+      "lastHealthCheck": "",
+      "environment": "Not selected",
+      "metadataState": "Unconfigured"
     },
     {
       "id": "PORT-03",
       "name": "Policy Status Feed Port",
       "responsibility": "Receives read-only policy status updates",
       "status": "Integration Not Configured",
-      "lastHealthCheck": ""
+      "lastHealthCheck": "",
+      "environment": "Not selected",
+      "metadataState": "Unconfigured"
     },
     {
       "id": "PORT-04",
       "name": "Status Update Feed Port",
       "responsibility": "Receives broker-safe record status updates",
       "status": "Integration Not Configured",
-      "lastHealthCheck": ""
+      "lastHealthCheck": "",
+      "environment": "Not selected",
+      "metadataState": "Unconfigured"
     },
     {
       "id": "PORT-05",
       "name": "Document Handoff Port",
       "responsibility": "Provides neutral document handoff metadata",
       "status": "Integration Not Configured",
-      "lastHealthCheck": ""
+      "lastHealthCheck": "",
+      "environment": "Not selected",
+      "metadataState": "Unconfigured"
     },
     {
       "id": "PORT-06",
       "name": "Email Intake Port",
       "responsibility": "Receives email intake metadata",
       "status": "Integration Not Configured",
-      "lastHealthCheck": ""
+      "lastHealthCheck": "",
+      "environment": "Not selected",
+      "metadataState": "Unconfigured"
     },
     {
       "id": "PORT-07",
       "name": "Notification Delivery Port",
       "responsibility": "Delivers notifications outside BrokerPro",
       "status": "Integration Not Configured",
-      "lastHealthCheck": ""
+      "lastHealthCheck": "",
+      "environment": "Not selected",
+      "metadataState": "Unconfigured"
     }
   ],
   "clients": [],
@@ -179,5 +197,41 @@
     "renewalWarningDays": 60,
     "dashboardPriorityOrdering": "urgent-first"
   },
-  "documentFiles": {}
+  "documentFiles": {},
+  "platformUsers": [
+    {
+      "id": "PLT-01",
+      "name": "BrokerPro Platform Operator",
+      "email": "platform@brokerpro.local",
+      "role": "Platform Superuser",
+      "status": "Active"
+    }
+  ],
+  "brokerageWorkspaces": [
+    {
+      "tenantId": "hrs-insurance",
+      "legalName": "HRS Insurance Brokers (Pty) Ltd",
+      "tradingName": "HRS Insurance Brokers",
+      "primaryContactName": "Johan Meyer",
+      "primaryContactEmail": "johan.m@hrsinsurance.co.za",
+      "intendedSubdomain": "hrs",
+      "branding": {
+        "tenantId": "hrs-insurance",
+        "brokerageName": "HRS Insurance Brokers (Pty) Ltd",
+        "logoUrl": "",
+        "primaryColor": "#000d22",
+        "accentColor": "#0F6E56",
+        "coBrandingText": "Brokerage workspace",
+        "subdomain": "hrs.brokerpro.local",
+        "status": "Published",
+        "verifiedDomain": ""
+      },
+      "lifecycleState": "Active",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "updatedAt": "2026-01-01T00:00:00.000Z"
+    }
+  ],
+  "platformActivity": [],
+  "provisioningReceipts": [],
+  "integrationExceptions": []
 }

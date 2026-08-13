@@ -1,47 +1,47 @@
 import { Request, Response, NextFunction } from 'express';
 import { db } from './db.js';
-import { StaffMember } from '../types.js';
+import { PlatformUser, StaffMember } from '../types.js';
 import crypto from 'crypto';
 
 export interface AuthenticatedRequest extends Request {
   tenantId?: string;
   user?: StaffMember;
+  platformUser?: PlatformUser;
   isBrokerageAdmin?: boolean;
+  isPlatformSuperuser?: boolean;
 }
 
 export interface UserSession {
   token: string;
   userId: string;
   tenantId: string;
+  principalType: 'brokerage' | 'platform';
   createdAt: number;
   expiresAt: number;
 }
 
 const activeSessions = new Map<string, UserSession>();
 
-export function createSession(userId: string): { token: string; user: StaffMember; expiresAt: number } {
+export function createSession(userId: string): { token: string; user?: StaffMember; platformUser?: PlatformUser; tenantId: string; expiresAt: number } {
   const staffList = db.get('staff');
   const user = staffList.find((s) => s.id === userId || s.email.toLowerCase() === userId.toLowerCase());
-  if (!user) {
-    throw new Error(`Staff member '${userId}' not found.`);
-  }
-
-  if (user.status === 'Suspended') {
-    throw new Error(`Account '${user.name}' is suspended.`);
-  }
+  const platformUser = db.get('platformUsers').find((s) => s.id === userId || s.email.toLowerCase() === userId.toLowerCase());
+  if (!user && !platformUser) throw new Error(`User '${userId}' not found.`);
+  if (user?.status === 'Suspended' || platformUser?.status === 'Suspended') throw new Error(`Account '${user?.name || platformUser?.name}' is suspended.`);
 
   const token = `TOKEN-${crypto.randomBytes(24).toString('hex')}`;
   const expiresAt = Date.now() + 24 * 3600 * 1000; // 24 hours
 
   activeSessions.set(token, {
     token,
-    userId: user.id,
-    tenantId: 'hrs-insurance',
+    userId: (user || platformUser)!.id,
+    tenantId: user ? 'hrs-insurance' : 'platform',
+    principalType: user ? 'brokerage' : 'platform',
     createdAt: Date.now(),
     expiresAt,
   });
 
-  return { token, user, expiresAt };
+  return { token, user, platformUser, tenantId: user ? 'hrs-insurance' : 'platform', expiresAt };
 }
 
 export function destroySession(token: string): boolean {
@@ -119,9 +119,26 @@ export function tenantAndAuthMiddleware(req: AuthenticatedRequest, res: Response
     return;
   }
 
-  // 3. Resolve fresh user record from DB
+  // 3. Resolve the fresh principal record from DB
   const staffList = db.get('staff');
   const freshUser = staffList.find((s) => s.id === session.userId);
+
+  if (session.principalType === 'platform') {
+    const platformUser = db.get('platformUsers').find((s) => s.id === session.userId);
+    if (!platformUser) {
+      res.status(401).json({ error: 'Platform Account Not Found', message: 'The platform operator associated with this session no longer exists.', status: 401 });
+      return;
+    }
+    if (platformUser.status === 'Suspended') {
+      res.status(403).json({ error: 'Account Suspended', message: 'The platform operator account is suspended.', status: 403 });
+      return;
+    }
+    req.platformUser = platformUser;
+    req.isPlatformSuperuser = true;
+    req.tenantId = 'platform';
+    next();
+    return;
+  }
 
   if (!freshUser) {
     res.status(401).json({

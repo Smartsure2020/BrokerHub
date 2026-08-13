@@ -2,7 +2,7 @@ import { Router, Response } from 'express';
 import { db } from '../db.js';
 import { AuthenticatedRequest, tenantAndAuthMiddleware, canAccessBook, createSession, destroySession } from '../auth.js';
 import { NeutralPortAdapter } from '../adapters/neutralPorts.js';
-import { Client, Quote, Claim, DocumentItem, ActionRequiredItem, SubmissionLedgerEntry, StaffMember, DraftItem, PolicyRecord, CommunicationDraft, ActivityEvent, NotificationItem, SLAPreferences } from '../../types.js';
+import { Client, Quote, Claim, DocumentItem, ActionRequiredItem, SubmissionLedgerEntry, StaffMember, DraftItem, PolicyRecord, CommunicationDraft, ActivityEvent, NotificationItem, SLAPreferences, BrokerageWorkspaceRecord, PlatformActivityEntry, ProvisioningReceipt, IntegrationMetadataState, IntegrationException, BookOfBusiness } from '../../types.js';
 import { SignedDocToken } from '../types.js';
 import crypto from 'crypto';
 
@@ -10,6 +10,13 @@ export const apiRouter = Router();
 
 // Apply Tenant & Authentication Middleware to ALL /api routes
 apiRouter.use(tenantAndAuthMiddleware);
+apiRouter.use((req: AuthenticatedRequest, res: Response, next) => {
+  if (req.isPlatformSuperuser && !req.path.startsWith('/platform/') && !req.path.startsWith('/auth/')) {
+    res.status(403).json({ error: 'Brokerage Workspace Required', message: 'Platform operators must use the platform control centre and cannot enter brokerage operational routes.', status: 403 });
+    return;
+  }
+  next();
+});
 
 // In-memory active signed tokens for document downloads
 const activeDocTokens = new Map<string, SignedDocToken>();
@@ -18,6 +25,48 @@ const activeDocTokens = new Map<string, SignedDocToken>();
 function sanitizeUser(user: StaffMember): Omit<StaffMember, 'password' | 'inviteToken'> {
   const { password, inviteToken, ...rest } = user as any;
   return rest;
+}
+
+function sanitizePlatformUser(user: any) {
+  const { password, ...rest } = user;
+  return rest;
+}
+
+function platformPasswordMatches(password: unknown): boolean {
+  const configuredPassword = process.env.BROKERPRO_PLATFORM_PASSWORD;
+  return Boolean(configuredPassword && typeof password === 'string' && password === configuredPassword);
+}
+
+function requirePlatform(req: AuthenticatedRequest, res: Response): boolean {
+  if (req.isPlatformSuperuser && req.platformUser) return true;
+  res.status(403).json({ error: 'Platform Permission Denied', message: 'Only platform superusers can access the brokerage control centre.', status: 403 });
+  return false;
+}
+
+function addPlatformActivity(req: AuthenticatedRequest, workspaceId: string, action: string, details: string, correlationId = `COR-PLT-${Date.now()}`): PlatformActivityEntry {
+  const actor = req.platformUser!;
+  const entry: PlatformActivityEntry = {
+    id: `PLAT-ACT-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    timestamp: new Date().toISOString(),
+    actorId: actor.id,
+    actorName: actor.name,
+    action,
+    workspaceId,
+    correlationId,
+    details,
+  };
+  db.update((data) => { data.platformActivity = [entry, ...(data.platformActivity || [])]; });
+  return entry;
+}
+
+function allowedLifecycleTransitions(current: BrokerageWorkspaceRecord['lifecycleState'], next: BrokerageWorkspaceRecord['lifecycleState']) {
+  const transitions: Record<BrokerageWorkspaceRecord['lifecycleState'], BrokerageWorkspaceRecord['lifecycleState'][]> = {
+    Draft: ['Pilot', 'Suspended'],
+    Pilot: ['Draft', 'Active', 'Suspended'],
+    Active: ['Suspended'],
+    Suspended: ['Pilot', 'Active'],
+  };
+  return current === next || transitions[current].includes(next);
 }
 
 function addActivity(req: AuthenticatedRequest, event: Omit<ActivityEvent, 'id' | 'timestamp' | 'actorDisplayName' | 'source'> & { source?: ActivityEvent['source'] }) {
@@ -60,13 +109,15 @@ apiRouter.post('/auth/login', (req: AuthenticatedRequest, res: Response) => {
 
   const staffList = db.get('staff');
   const user = staffList.find((s) => s.id === target || s.email.toLowerCase() === target.toLowerCase());
+  const platformUser = db.get('platformUsers').find((s) => s.id === target || s.email.toLowerCase() === target.toLowerCase());
 
-  if (!user || !user.password || !password || password !== user.password) {
+  const passwordMatches = user ? Boolean(user.password && password && password === user.password) : Boolean(platformUser && platformPasswordMatches(password));
+  if ((!user && !platformUser) || !passwordMatches) {
     db.logAudit({
       tenantId: 'hrs-insurance',
-      actorId: user?.id || 'anonymous',
-      actorName: user?.name || target,
-      actorRole: user?.role || 'None',
+      actorId: user?.id || platformUser?.id || 'anonymous',
+      actorName: user?.name || platformUser?.name || target,
+      actorRole: user?.role || platformUser?.role || 'None',
       action: 'USER_LOGIN_FAILED',
       targetEntity: 'SessionToken',
       entityRef: target,
@@ -79,36 +130,40 @@ apiRouter.post('/auth/login', (req: AuthenticatedRequest, res: Response) => {
     return;
   }
 
-  if (user.status === 'Suspended') {
-    res.status(403).json({ error: 'Account Suspended', message: `Staff account '${user.name}' is suspended.` });
+  if ((user || platformUser)!.status === 'Suspended') {
+    res.status(403).json({ error: 'Account Suspended', message: `Account '${(user || platformUser)!.name}' is suspended.` });
     return;
   }
 
-  if (user.status === 'Invited') {
+  if (user?.status === 'Invited') {
     res.status(403).json({ error: 'Invitation Pending', message: `Account '${user.name}' must accept invitation before signing in.` });
     return;
   }
 
   try {
-    const session = createSession(user.id);
+    const session = createSession((user || platformUser)!.id);
+    const principal = user || platformUser!;
     db.logAudit({
-      tenantId: 'hrs-insurance',
-      actorId: user.id,
-      actorName: user.name,
-      actorRole: user.role,
+      tenantId: session.tenantId,
+      actorId: principal.id,
+      actorName: principal.name,
+      actorRole: principal.role,
       action: 'USER_LOGIN_SUCCESS',
       targetEntity: 'SessionToken',
-      entityRef: user.id,
+      entityRef: principal.id,
       correlationId: `COR-AUTH-${Date.now()}`,
-      details: `User '${user.name}' successfully authenticated with password. Session token issued.`,
+      details: `User '${principal.name}' successfully authenticated with password. Session token issued.`,
       status: 'SUCCESS',
     });
 
     res.json({
       token: session.token,
-      user: sanitizeUser(session.user),
+      user: session.user ? sanitizeUser(session.user) : undefined,
+      platformUser: session.platformUser ? sanitizePlatformUser(session.platformUser) : undefined,
+      principalType: session.platformUser ? 'platform' : 'brokerage',
+      tenantId: session.tenantId,
       expiresAt: new Date(session.expiresAt).toISOString(),
-      tenantBranding: db.get('tenantBranding'),
+      tenantBranding: session.user ? db.get('tenantBranding') : null,
     });
   } catch (err: any) {
     res.status(400).json({ error: 'Login Error', message: err.message });
@@ -117,7 +172,9 @@ apiRouter.post('/auth/login', (req: AuthenticatedRequest, res: Response) => {
 
 apiRouter.get('/auth/me', (req: AuthenticatedRequest, res: Response) => {
   res.json({
-    user: sanitizeUser(req.user!),
+    user: req.user ? sanitizeUser(req.user) : undefined,
+    platformUser: req.platformUser ? sanitizePlatformUser(req.platformUser) : undefined,
+    principalType: req.isPlatformSuperuser ? 'platform' : 'brokerage',
     tenantId: req.tenantId,
     isBrokerageAdmin: req.isBrokerageAdmin,
     tenantBranding: db.get('tenantBranding'),
@@ -132,16 +189,17 @@ apiRouter.post('/auth/logout', (req: AuthenticatedRequest, res: Response) => {
     destroySession(token);
   }
 
+  const actor = req.user || req.platformUser!;
   db.logAudit({
-    tenantId: req.tenantId!,
-    actorId: req.user!.id,
-    actorName: req.user!.name,
-    actorRole: req.user!.role,
+    tenantId: req.tenantId || 'platform',
+    actorId: actor.id,
+    actorName: actor.name,
+    actorRole: actor.role,
     action: 'USER_LOGOUT',
     targetEntity: 'SessionToken',
-    entityRef: req.user!.id,
+    entityRef: actor.id,
     correlationId: `COR-AUTH-${Date.now()}`,
-    details: `User '${req.user!.name}' logged out. Session invalidated.`,
+    details: `User '${actor.name}' logged out. Session invalidated.`,
     status: 'SUCCESS',
   });
 
@@ -214,6 +272,102 @@ apiRouter.post('/auth/accept-invite', (req: AuthenticatedRequest, res: Response)
     user: sanitizeUser(updatedMember),
     expiresAt: new Date(session.expiresAt).toISOString(),
   });
+});
+
+// PLATFORM CONTROL CENTRE. This surface is separate from every brokerage workspace.
+apiRouter.get('/platform/workspaces', (req: AuthenticatedRequest, res: Response) => {
+  if (!requirePlatform(req, res)) return;
+  res.json(db.get('brokerageWorkspaces'));
+});
+
+apiRouter.get('/platform/activity', (req: AuthenticatedRequest, res: Response) => {
+  if (!requirePlatform(req, res)) return;
+  res.json(db.get('platformActivity'));
+});
+
+apiRouter.post('/platform/workspaces/onboarding', (req: AuthenticatedRequest, res: Response) => {
+  if (!requirePlatform(req, res)) return;
+  const body = req.body || {};
+  const legalName = String(body.legalName || '').trim();
+  const tradingName = String(body.tradingName || '').trim();
+  const primaryContactName = String(body.primaryContactName || '').trim();
+  const primaryContactEmail = String(body.primaryContactEmail || '').trim().toLowerCase();
+  const intendedSubdomain = String(body.intendedSubdomain || '').trim().toLowerCase();
+  if (!legalName || !tradingName || !primaryContactName || !primaryContactEmail || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(intendedSubdomain)) {
+    res.status(400).json({ error: 'Invalid Onboarding Record', message: 'Legal name, trading name, primary contact and a valid intended subdomain are required.' });
+    return;
+  }
+  if (db.get('brokerageWorkspaces').some((item) => item.intendedSubdomain === intendedSubdomain)) {
+    res.status(409).json({ error: 'Subdomain Unavailable', message: `The intended subdomain '${intendedSubdomain}' is already recorded.` });
+    return;
+  }
+  const tenantId = `TEN-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+  const now = new Date().toISOString();
+  const branding = {
+    tenantId,
+    brokerageName: tradingName,
+    logoUrl: String(body.branding?.logoUrl || ''),
+    primaryColor: String(body.branding?.primaryColor || '#000d22'),
+    accentColor: String(body.branding?.accentColor || '#0F6E56'),
+    coBrandingText: String(body.branding?.coBrandingText || 'Brokerage workspace'),
+    subdomain: intendedSubdomain,
+    status: 'Draft' as const,
+    verifiedDomain: '',
+  };
+  const workspace: BrokerageWorkspaceRecord = {
+    tenantId,
+    legalName,
+    tradingName,
+    primaryContactName,
+    primaryContactEmail,
+    intendedSubdomain,
+    branding,
+    plannedBooks: Array.isArray(body.plannedBooks) ? body.plannedBooks.map((item: unknown) => String(item).trim()).filter(Boolean) : [],
+    initialAdministratorName: String(body.initialAdministratorName || '').trim(),
+    initialAdministratorEmail: String(body.initialAdministratorEmail || '').trim().toLowerCase(),
+    initialAdministratorRole: String(body.initialAdministratorRole || 'Brokerage Administrator').trim(),
+    lifecycleState: 'Draft',
+    createdAt: now,
+    updatedAt: now,
+  };
+  const correlationId = `COR-ONB-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+  const receipt: ProvisioningReceipt = {
+    id: `PROV-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+    workspaceId: tenantId,
+    issuedAt: now,
+    correlationId,
+    result: 'Workspace record created',
+    message: 'Workspace record created — activation dependencies outstanding until all required ports and identity steps are configured.',
+    activationDependencies: ['Identity setup', 'Required neutral ports', 'Domain and email configuration'],
+  };
+  db.transaction((data) => {
+    data.brokerageWorkspaces = [workspace, ...(data.brokerageWorkspaces || [])];
+    data.provisioningReceipts = [receipt, ...(data.provisioningReceipts || [])];
+  });
+  addPlatformActivity(req, tenantId, 'BROKERAGE_WORKSPACE_CREATED', `Created workspace record for '${tradingName}'. Lifecycle state: Draft. Activation dependencies remain outstanding.`, correlationId);
+  db.logAudit({ tenantId: 'platform', actorId: req.platformUser!.id, actorName: req.platformUser!.name, actorRole: req.platformUser!.role, action: 'BROKERAGE_WORKSPACE_CREATED', targetEntity: 'BrokerageWorkspace', entityRef: tenantId, correlationId, details: receipt.message, status: 'SUCCESS' });
+  res.status(201).json({ workspace, provisioningReceipt: receipt });
+});
+
+apiRouter.patch('/platform/workspaces/:tenantId/lifecycle', (req: AuthenticatedRequest, res: Response) => {
+  if (!requirePlatform(req, res)) return;
+  const nextState = req.body?.lifecycleState as BrokerageWorkspaceRecord['lifecycleState'];
+  const workspace = db.get('brokerageWorkspaces').find((item) => item.tenantId === req.params.tenantId);
+  if (!workspace) {
+    res.status(404).json({ error: 'Not Found', message: `Brokerage workspace '${req.params.tenantId}' was not found.` });
+    return;
+  }
+  if (!['Draft', 'Pilot', 'Active', 'Suspended'].includes(nextState) || !allowedLifecycleTransitions(workspace.lifecycleState, nextState)) {
+    res.status(409).json({ error: 'Invalid Lifecycle Transition', message: `Cannot move workspace '${workspace.tradingName}' from ${workspace.lifecycleState} to ${nextState}.` });
+    return;
+  }
+  const now = new Date().toISOString();
+  const updated = { ...workspace, lifecycleState: nextState, updatedAt: now };
+  const correlationId = `COR-LIFE-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+  db.set('brokerageWorkspaces', db.get('brokerageWorkspaces').map((item) => item.tenantId === workspace.tenantId ? updated : item));
+  addPlatformActivity(req, workspace.tenantId, 'BROKERAGE_LIFECYCLE_CHANGED', `Changed '${workspace.tradingName}' from ${workspace.lifecycleState} to ${nextState}.`, correlationId);
+  db.logAudit({ tenantId: 'platform', actorId: req.platformUser!.id, actorName: req.platformUser!.name, actorRole: req.platformUser!.role, action: 'BROKERAGE_LIFECYCLE_CHANGED', targetEntity: 'BrokerageWorkspace', entityRef: workspace.tenantId, correlationId, details: `Lifecycle state changed from ${workspace.lifecycleState} to ${nextState}.`, status: 'SUCCESS' });
+  res.json(updated);
 });
 
 // DRAFTS PERSISTENCE ENDPOINTS
@@ -400,8 +554,64 @@ apiRouter.put('/tenant/branding', (req: AuthenticatedRequest, res: Response) => 
 // 2. NEUTRAL INTEGRATION PORTS
 apiRouter.get('/tenant/ports', (req: AuthenticatedRequest, res: Response) => {
   const portsList = db.get('ports');
-  const evaluatedPorts = portsList.map((p) => NeutralPortAdapter.getPortStatus(p.name));
+  const evaluatedPorts = portsList.map((p) => ({ id: p.id, name: p.name, ...NeutralPortAdapter.getPortStatus(p.name), owner: p.owner, environment: p.environment || 'Not selected', metadataState: p.metadataState || 'Unconfigured', lastCheckedAt: p.lastCheckedAt || '', supportContact: p.supportContact || '' }));
   res.json(evaluatedPorts);
+});
+
+apiRouter.patch('/tenant/ports/:id/metadata', (req: AuthenticatedRequest, res: Response) => {
+  if (!req.isBrokerageAdmin) {
+    res.status(403).json({ error: 'Permission Denied', message: 'Only Brokerage Administrators can update connector metadata.' });
+    return;
+  }
+  const existing = db.get('ports').find((port) => port.id === req.params.id);
+  if (!existing) {
+    res.status(404).json({ error: 'Not Found', message: `Integration port '${req.params.id}' was not found.` });
+    return;
+  }
+  const metadataState = ['Unconfigured', 'Standby', 'Exception'].includes(req.body?.metadataState) ? req.body.metadataState as IntegrationMetadataState : existing.metadataState || 'Unconfigured';
+  const updated = { ...existing, owner: String(req.body?.owner || ''), environment: ['Not selected', 'Sandbox', 'Pilot', 'Production'].includes(req.body?.environment) ? req.body.environment : 'Not selected', metadataState, lastCheckedAt: new Date().toISOString(), supportContact: String(req.body?.supportContact || '') };
+  db.set('ports', db.get('ports').map((port) => port.id === existing.id ? updated : port));
+  db.logAudit({ tenantId: req.tenantId!, actorId: req.user!.id, actorName: req.user!.name, actorRole: req.user!.role, action: 'INTEGRATION_METADATA_UPDATED', targetEntity: 'NeutralIntegrationPort', entityRef: existing.id, correlationId: `COR-PORT-${Date.now()}`, details: `Updated configuration metadata for '${existing.name}'. Port remains Integration Not Configured until a later connector phase.`, status: 'SUCCESS' });
+  res.json({ id: updated.id, name: updated.name, ...NeutralPortAdapter.getPortStatus(updated.name), owner: updated.owner, environment: updated.environment, metadataState: updated.metadataState, lastCheckedAt: updated.lastCheckedAt, supportContact: updated.supportContact });
+});
+
+apiRouter.get('/tenant/integration-exceptions', (req: AuthenticatedRequest, res: Response) => {
+  res.json(db.get('integrationExceptions') || []);
+});
+
+apiRouter.post('/tenant/integration-exceptions', (req: AuthenticatedRequest, res: Response) => {
+  if (!req.isBrokerageAdmin) {
+    res.status(403).json({ error: 'Permission Denied', message: 'Only Brokerage Administrators can queue integration exceptions.' });
+    return;
+  }
+  const port = db.get('ports').find((item) => item.id === req.body?.portId);
+  if (!port || !req.body?.summary) {
+    res.status(400).json({ error: 'Bad Request', message: 'A valid port and exception summary are required.' });
+    return;
+  }
+  const exception: IntegrationException = { id: `INT-EX-${crypto.randomBytes(5).toString('hex').toUpperCase()}`, portId: port.id, correlationId: `COR-INT-${crypto.randomBytes(5).toString('hex').toUpperCase()}`, occurredAt: new Date().toISOString(), summary: String(req.body.summary), state: 'Open' };
+  db.set('integrationExceptions', [exception, ...(db.get('integrationExceptions') || [])]);
+  db.logAudit({ tenantId: req.tenantId!, actorId: req.user!.id, actorName: req.user!.name, actorRole: req.user!.role, action: 'INTEGRATION_EXCEPTION_QUEUED', targetEntity: 'IntegrationException', entityRef: exception.id, correlationId: exception.correlationId, details: `Queued an exception for '${port.name}'. No message or record was delivered externally.`, status: 'SUCCESS' });
+  res.status(201).json(exception);
+});
+
+apiRouter.patch('/tenant/integration-exceptions/:id/state', (req: AuthenticatedRequest, res: Response) => {
+  if (!req.isBrokerageAdmin) {
+    res.status(403).json({ error: 'Permission Denied', message: 'Only Brokerage Administrators can update integration exception state.' });
+    return;
+  }
+  if (!['Open', 'Acknowledged', 'Resolved'].includes(req.body?.state)) {
+    res.status(400).json({ error: 'Bad Request', message: 'Exception state must be Open, Acknowledged or Resolved.' });
+    return;
+  }
+  const existing = db.get('integrationExceptions').find((item) => item.id === req.params.id);
+  if (!existing) {
+    res.status(404).json({ error: 'Not Found', message: `Integration exception '${req.params.id}' was not found.` });
+    return;
+  }
+  const updated = { ...existing, state: req.body.state };
+  db.set('integrationExceptions', db.get('integrationExceptions').map((item) => item.id === existing.id ? updated : item));
+  res.json(updated);
 });
 
 // 3. STAFF & MEMBERSHIP MANAGEMENT
@@ -516,8 +726,49 @@ apiRouter.patch('/staff/:id/status', (req: AuthenticatedRequest, res: Response) 
 // 4. BOOKS OF BUSINESS
 apiRouter.get('/books', (req: AuthenticatedRequest, res: Response) => {
   const books = db.get('books');
-  const accessibleBooks = books.filter((b) => canAccessBook(req.user!, req.isBrokerageAdmin!, b.id));
+  const accessibleBooks = books.filter((b) => (b.tenantId || 'hrs-insurance') === req.tenantId && canAccessBook(req.user!, req.isBrokerageAdmin!, b.id));
   res.json(accessibleBooks);
+});
+
+apiRouter.post('/books', (req: AuthenticatedRequest, res: Response) => {
+  if (!req.isBrokerageAdmin) {
+    res.status(403).json({ error: 'Permission Denied', message: 'Only Brokerage Administrators can create books of business.' });
+    return;
+  }
+  const name = String(req.body?.name || '').trim();
+  if (!name) {
+    res.status(400).json({ error: 'Bad Request', message: 'A book name is required.' });
+    return;
+  }
+  if (db.get('books').some((book) => (book.tenantId || 'hrs-insurance') === req.tenantId && book.name.toLowerCase() === name.toLowerCase())) {
+    res.status(409).json({ error: 'Duplicate Book', message: `A book named '${name}' already exists in this brokerage.` });
+    return;
+  }
+  const book: BookOfBusiness = { id: `BOK-${crypto.randomBytes(4).toString('hex').toUpperCase()}`, tenantId: req.tenantId, name, clientCount: 0, totalSumInsured: 0, assignedBroker: '' };
+  db.set('books', [book, ...db.get('books')]);
+  db.logAudit({ tenantId: req.tenantId!, actorId: req.user!.id, actorName: req.user!.name, actorRole: req.user!.role, action: 'BOOK_CREATED', targetEntity: 'BookOfBusiness', entityRef: book.id, correlationId: `COR-BOOK-${Date.now()}`, details: `Created book of business '${book.name}'.`, status: 'SUCCESS' });
+  res.status(201).json(book);
+});
+
+apiRouter.patch('/books/:id/assign', (req: AuthenticatedRequest, res: Response) => {
+  if (!req.isBrokerageAdmin) {
+    res.status(403).json({ error: 'Permission Denied', message: 'Only Brokerage Administrators can assign books of business.' });
+    return;
+  }
+  const book = db.get('books').find((item) => item.id === req.params.id && (item.tenantId || 'hrs-insurance') === req.tenantId);
+  const staff = db.get('staff').find((item) => item.id === req.body?.staffId && item.status !== 'Suspended');
+  if (!book || !staff) {
+    res.status(404).json({ error: 'Not Found', message: 'The requested book or active staff member was not found.' });
+    return;
+  }
+  const updatedStaff = { ...staff, assignedBooks: Array.from(new Set([...staff.assignedBooks, book.id])) };
+  const updatedBook = { ...book, assignedBroker: staff.name };
+  db.transaction((data) => {
+    data.staff = data.staff.map((item) => item.id === staff.id ? updatedStaff : item);
+    data.books = data.books.map((item) => item.id === book.id ? updatedBook : item);
+  });
+  db.logAudit({ tenantId: req.tenantId!, actorId: req.user!.id, actorName: req.user!.name, actorRole: req.user!.role, action: 'BOOK_ASSIGNED', targetEntity: 'BookOfBusiness', entityRef: book.id, correlationId: `COR-BOOK-${Date.now()}`, details: `Assigned book '${book.name}' to '${staff.name}'.`, status: 'SUCCESS' });
+  res.json({ book: updatedBook, staff: sanitizeUser(updatedStaff) });
 });
 
 // 5. CLIENTS

@@ -17,7 +17,11 @@ export type ViewTab =
   | 'brokerage-admin'
   | 'brokerage-team'
   | 'team-workload'
-  | 'admin-queue';
+  | 'admin-queue'
+  | 'platform-control';
+
+export type PlatformWorkspaceLifecycle = 'Draft' | 'Pilot' | 'Active' | 'Suspended';
+export type IntegrationMetadataState = 'Unconfigured' | 'Standby' | 'Exception';
 
 export type UserRole = 
   | 'Brokerage Administrator (HRS)'
@@ -32,6 +36,7 @@ export type UserRole =
 
 export interface BookOfBusiness {
   id: string;
+  tenantId?: string;
   name: string; // e.g. "Commercial Property & Fleet", "Heavy Transport", "Liability & Cyber"
   clientCount: number;
   totalSumInsured: number;
@@ -235,6 +240,52 @@ export interface TenantBranding {
   verifiedDomain: string;
 }
 
+export interface PlatformUser {
+  id: string;
+  name: string;
+  email: string;
+  role: 'Platform Superuser';
+  status: 'Active' | 'Suspended';
+}
+
+export interface BrokerageWorkspaceRecord {
+  tenantId: string;
+  legalName: string;
+  tradingName: string;
+  primaryContactName: string;
+  primaryContactEmail: string;
+  intendedSubdomain: string;
+  branding: TenantBranding;
+  plannedBooks?: string[];
+  initialAdministratorName?: string;
+  initialAdministratorEmail?: string;
+  initialAdministratorRole?: string;
+  lifecycleState: PlatformWorkspaceLifecycle;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PlatformActivityEntry {
+  id: string;
+  timestamp: string;
+  actorId: string;
+  actorName: string;
+  action: string;
+  workspaceId: string;
+  correlationId: string;
+  details: string;
+}
+
+export interface ProvisioningReceipt {
+  id: string;
+  workspaceId: string;
+  issuedAt: string;
+  correlationId: string;
+  result: 'Workspace record created';
+  message: string;
+  activationDependencies: string[];
+}
+
 export interface NeutralIntegrationPort {
   id: string;
   name: string;
@@ -242,6 +293,20 @@ export interface NeutralIntegrationPort {
   status: 'Integration Not Configured';
   lastHealthCheck: string;
   detail?: string;
+  owner?: string;
+  environment?: 'Not selected' | 'Sandbox' | 'Pilot' | 'Production';
+  metadataState?: IntegrationMetadataState;
+  lastCheckedAt?: string;
+  supportContact?: string;
+}
+
+export interface IntegrationException {
+  id: string;
+  portId: string;
+  correlationId: string;
+  occurredAt: string;
+  summary: string;
+  state: 'Open' | 'Acknowledged' | 'Resolved';
 }
 
 export interface NotificationItem {
